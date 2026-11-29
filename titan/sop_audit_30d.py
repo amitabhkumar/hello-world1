@@ -1498,11 +1498,12 @@ def main() -> None:
 
     bse_df_raw = compute_bse_30d(token, hist_files, ref_data, integrity_log)
     if not bse_df_raw.empty and "isin" in bse_df_raw.columns:
-        valid_bse_isin = bse_df_raw[bse_df_raw["isin"].astype(str).str.startswith("IN")]
-        ref_data["bse_isin_map"] = (
-            valid_bse_isin.drop_duplicates(subset=["symbol"], keep="last")
-            .set_index(valid_bse_isin["symbol"].str.upper())["isin"]
-            .to_dict()
+        valid_bse_isin = (
+            bse_df_raw[bse_df_raw["isin"].astype(str).str.startswith("IN")]
+            .drop_duplicates(subset=["symbol"], keep="last")
+        )
+        ref_data["bse_isin_map"] = dict(
+            zip(valid_bse_isin["symbol"].str.upper(), valid_bse_isin["isin"])
         )
 
     nse_raw, ca_applied = compute_nse_all_series_30d(token, hist_files, ref_data, integrity_log)
