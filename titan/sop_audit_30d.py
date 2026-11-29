@@ -1,10 +1,7 @@
-"""TITAN MOMENTUM SOP V3.0 (Rev 1) — Reference A Math Engine & Ledger Audit (60-Session Edition).
+"""TITAN MOMENTUM SOP V3.0 (Rev 1) — Reference A Math Engine & Access-Flagged Digest (Step 1).
 - Ingests ALL NSE Bhavcopy series (tagged, never dropped), BSE Bhavcopies, and NSE Index closes.
-- Fixes RVOL20 special-session bug by rolling strictly over normal comparable sessions.
-- Computes Reference A metrics: ret_1d/3d/5d/20d, gap_pct, open_to_close_pct, close_location,
-  high_to_close_giveback_pct, RVOL20, deliv_ratio20, MA20/MA50, 20/50-session breakouts,
-  Nifty 50 & Nifty 500 benchmark excess, available_history_sessions, and CA anomaly flags.
-- Outputs a compact, valid JSON digest (sop_v3_latest_session_digest.json) for low-token LLM use.
+- Tags ETFs/REITs/InvITs via Incoming sec_list_*.csv so Top-20 & Top-5 RVOL20 baselines stay pure ordinary equities.
+- Joins latest Incoming price bands, GSM, Short-Term ASM, and band changes as SOP V3 Section 3 access labels.
 - Writes ONLY to Market_Data/Audit_30D_Test on Drive and local audit_30d_output/."""
 from __future__ import annotations
 
@@ -28,9 +25,17 @@ OUT_DIR.mkdir(exist_ok=True)
 SPECIAL_SESSIONS = {"2026-11-08"}
 CA_ANOMALY_RET_PCT = 35.0
 
+ETF_NAME_RE = re.compile(
+    r"\b(ETF|BEES|IETF|LIQUID|GOLD|SILVER|NIFTY|SENSEX|BHARAT\s*BOND|REIT|INVIT|INDEX\s*FUND|EXCHANGE\s*TRADED)\b",
+    re.IGNORECASE,
+)
+ETF_SYM_RE = re.compile(
+    r"(BEES|IETF|ETF|LIQUID|GOLD|SILVER|NIFTY|SENSEX|LOWVOL|LARGEMID|MAKEINDIA|ELMDIV|MID150|SMALL250|ALPHA50|MOM100|GILT)$",
+    re.IGNORECASE,
+)
+
 
 def sanitize_json(obj: Any) -> Any:
-    """Convert NaN/Inf floats to None for strict JSON compliance."""
     if isinstance(obj, float):
         return None if (math.isnan(obj) or math.isinf(obj)) else obj
     if isinstance(obj, dict):
@@ -208,8 +213,74 @@ def pick_col(df: pd.DataFrame, candidates: list[str]) -> str | None:
     return None
 
 
+def pick_latest_incoming(
+    incoming_files: list[dict[str, Any]], pattern: str
+) -> dict[str, Any] | None:
+    matched: list[tuple[str, dict[str, Any]]] = []
+    for f in incoming_files:
+        m = re.search(pattern, f["name"], re.IGNORECASE)
+        if m:
+            dt_key = f"{m.group(3)}-{m.group(2)}-{m.group(1)}"
+            matched.append((dt_key, f))
+    if not matched:
+        return None
+    matched.sort(key=lambda x: x[0])
+    return matched[-1][1]
+
+
+def load_incoming_access_metadata(
+    token: str, incoming_files: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Load latest sec_list, GSM, Short-Term ASM, and eq_band_changes from Incoming."""
+    sec_file = pick_latest_incoming(incoming_files, r"^sec_list_(\d{2})(\d{2})(\d{4})\.csv$")
+    gsm_file = pick_latest_incoming(incoming_files, r"List_of_GSM_Securities_(\d{2})(\d{2})(\d{4})_records\.csv$")
+    asm_file = pick_latest_incoming(incoming_files, r"List_of_Short_Term_ASM_Securities_(\d{2})(\d{2})(\d{4})_records\.csv$")
+    band_file = pick_latest_incoming(incoming_files, r"^eq_band_changes_(\d{2})(\d{2})(\d{4})\.csv$")
+
+    sec_info: dict[str, dict[str, Any]] = {}
+    if sec_file:
+        df = normalize_cols(pd.read_csv(io.BytesIO(download_bytes(token, sec_file["id"]))))
+        sym_col = pick_col(df, ["SYMBOL"])
+        name_col = pick_col(df, ["SECURITY_NAME", "NAME_OF_COMPANY", "SECURITY"])
+        band_col = pick_col(df, ["BAND", "PRICE_BAND"])
+        if sym_col:
+            for _, row in df.iterrows():
+                sym = str(row[sym_col]).strip().upper()
+                sec_name = str(row[name_col]).strip() if name_col and pd.notna(row[name_col]) else ""
+                band_val = str(row[band_col]).strip() if band_col and pd.notna(row[band_col]) else ""
+                sec_info[sym] = {
+                    "security_name": sec_name,
+                    "price_band": band_val,
+                    "is_etf_name": bool(ETF_NAME_RE.search(sec_name)),
+                }
+
+    def load_symbol_set(file_obj: dict[str, Any] | None) -> set[str]:
+        if not file_obj:
+            return set()
+        try:
+            df = normalize_cols(pd.read_csv(io.BytesIO(download_bytes(token, file_obj["id"]))))
+            sym_col = pick_col(df, ["SYMBOL", "NSE_SYMBOL", "SECURITY_SYMBOL", "SCRIP_ID"])
+            if not sym_col:
+                return set()
+            return set(df[sym_col].dropna().astype(str).str.strip().str.upper())
+        except Exception:
+            return set()
+
+    return {
+        "sources": {
+            "sec_list": sec_file["name"] if sec_file else None,
+            "gsm_list": gsm_file["name"] if gsm_file else None,
+            "st_asm_list": asm_file["name"] if asm_file else None,
+            "eq_band_changes": band_file["name"] if band_file else None,
+        },
+        "sec_info": sec_info,
+        "gsm_symbols": load_symbol_set(gsm_file),
+        "st_asm_symbols": load_symbol_set(asm_file),
+        "band_changed_symbols": load_symbol_set(band_file),
+    }
+
+
 def apply_reference_a_equity_math(df: pd.DataFrame, group_cols: list[str]) -> pd.DataFrame:
-    """Apply exact SOP V3 Reference A calculations over normal comparable sessions."""
     df = df.sort_values(group_cols + ["trading_date"]).reset_index(drop=True)
     df["is_special_session"] = df["trading_date"].isin(SPECIAL_SESSIONS)
 
@@ -239,7 +310,6 @@ def apply_reference_a_equity_math(df: pd.DataFrame, group_cols: list[str]) -> pd
     df["ret_5d_pct"] = g_all["close"].pct_change(5).mul(100)
     df["ret_20d_pct"] = g_all["close"].pct_change(20).mul(100)
 
-    # Filter to normal, valid sessions BEFORE rolling so special sessions never poison windows
     norm_mask = (~df["is_special_session"]) & df["data_quality_ok"]
     norm = df.loc[norm_mask, group_cols + ["trading_date", "close", "high", "low", "volume"]].copy()
     has_deliv = "deliv_qty" in df.columns
@@ -285,13 +355,12 @@ def apply_reference_a_equity_math(df: pd.DataFrame, group_cols: list[str]) -> pd
             df["deliv_qty_ma20_prior"] > 0, df["deliv_qty"] / df["deliv_qty_ma20_prior"], np.nan
         )
 
-    round_cols = [
+    for col in [
         "ret_1d_pct", "ret_3d_pct", "ret_5d_pct", "ret_20d_pct",
         "gap_pct", "open_to_close_pct", "close_location", "high_to_close_giveback_pct",
         "vol_ma20_prior", "rvol20", "prior_high_20d", "prior_low_20d", "ma20", "ma20_dist_pct",
         "prior_high_50d", "prior_low_50d", "ma50", "ma50_dist_pct", "deliv_ratio20",
-    ]
-    for col in round_cols:
+    ]:
         if col in df.columns:
             df[col] = df[col].round(4)
 
@@ -299,7 +368,6 @@ def apply_reference_a_equity_math(df: pd.DataFrame, group_cols: list[str]) -> pd
 
 
 def attach_benchmark_excess(eq_df: pd.DataFrame, idx_df: pd.DataFrame) -> pd.DataFrame:
-    """Attach stock-minus-benchmark excess returns (1d/3d/5d/20d) vs Nifty 50 & Nifty 500."""
     if eq_df.empty or idx_df.empty:
         return eq_df
 
@@ -322,7 +390,9 @@ def attach_benchmark_excess(eq_df: pd.DataFrame, idx_df: pd.DataFrame) -> pd.Dat
     return out
 
 
-def compute_nse_all_series_30d(token: str, hist_files: list[dict[str, Any]]) -> pd.DataFrame:
+def compute_nse_all_series_30d(
+    token: str, hist_files: list[dict[str, Any]], access_meta: dict[str, Any]
+) -> pd.DataFrame:
     by_date = {
         key[1]: f
         for f in hist_files
@@ -381,9 +451,15 @@ def compute_nse_all_series_30d(token: str, hist_files: list[dict[str, Any]]) -> 
 
     all_df = apply_reference_a_equity_math(pd.concat(frames, ignore_index=True), ["symbol", "series"])
     last_30_dates = set(sorted_dates[-30:])
-    return all_df[all_df["trading_date"].isin(last_30_dates)].sort_values(
+    out = all_df[all_df["trading_date"].isin(last_30_dates)].sort_values(
         ["trading_date", "symbol", "series"]
+    ).copy()
+
+    sec_info = access_meta["sec_info"]
+    out["is_etf_or_non_ordinary"] = out["symbol"].apply(
+        lambda s: bool(sec_info.get(s.upper(), {}).get("is_etf_name", False) or ETF_SYM_RE.search(s))
     )
+    return out
 
 
 def compute_bse_30d(token: str, hist_files: list[dict[str, Any]]) -> pd.DataFrame:
@@ -498,15 +574,52 @@ def compute_nse_indices_30d(token: str, hist_files: list[dict[str, Any]]) -> pd.
     )
 
 
+def enrich_access_record(rec: dict[str, Any], access_meta: dict[str, Any]) -> dict[str, Any]:
+    sym = str(rec.get("symbol", "")).upper()
+    series = str(rec.get("series", "")).upper()
+    info = access_meta["sec_info"].get(sym, {})
+    band = info.get("price_band") or None
+    is_gsm = sym in access_meta["gsm_symbols"]
+    is_st_asm = sym in access_meta["st_asm_symbols"]
+    band_changed = sym in access_meta["band_changed_symbols"]
+
+    notes: list[str] = []
+    if series == "BE":
+        notes.append("Trade-for-Trade (BE)")
+    if is_gsm:
+        notes.append("GSM")
+    if is_st_asm:
+        notes.append("Short-Term ASM")
+    if band in {"2", "5"}:
+        notes.append(f"Tight Band ({band}%)")
+    if band_changed:
+        notes.append("Band Changed")
+
+    if notes:
+        status = "Constrained"
+    elif access_meta["sources"]["sec_list"]:
+        status = "No known special constraint"
+    else:
+        status = "Unknown"
+
+    rec["price_band"] = band
+    rec["is_gsm"] = is_gsm
+    rec["is_st_asm"] = is_st_asm
+    rec["band_changed"] = band_changed
+    rec["access_status"] = status
+    rec["access_notes"] = notes
+    return rec
+
+
 def build_latest_session_digest(
-    nse_df: pd.DataFrame, bse_df: pd.DataFrame, idx_df: pd.DataFrame
+    nse_df: pd.DataFrame, bse_df: pd.DataFrame, idx_df: pd.DataFrame, access_meta: dict[str, Any]
 ) -> dict[str, Any]:
     if nse_df.empty:
         return {}
 
     latest_dt = str(nse_df["trading_date"].max())
     day = nse_df[(nse_df["trading_date"] == latest_dt) & (nse_df["data_quality_ok"])].copy()
-    eq_day = day[day["is_eq_be"] & (~day["ca_anomaly_flag"])].copy()
+    eq_ord = day[day["is_eq_be"] & (~day["ca_anomaly_flag"]) & (~day["is_etf_or_non_ordinary"])].copy()
 
     cols = [
         "symbol", "series", "available_history_sessions", "close",
@@ -516,22 +629,23 @@ def build_latest_session_digest(
         "reported_turnover", "is_breakout_20d", "is_breakout_50d",
         "is_breakdown_20d", "is_breakdown_50d",
     ]
-    cols = [c for c in cols if c in eq_day.columns]
+    cols = [c for c in cols if c in eq_ord.columns]
 
-    top20_gainers = eq_day.sort_values("ret_1d_pct", ascending=False).head(20)[cols].to_dict("records")
-    top20_losers = eq_day.sort_values("ret_1d_pct", ascending=True).head(20)[cols].to_dict("records")
+    def to_enriched(df_slice: pd.DataFrame) -> list[dict[str, Any]]:
+        return [enrich_access_record(r, access_meta) for r in df_slice[cols].to_dict("records")]
 
-    pos_base = (
-        eq_day[(eq_day["ret_1d_pct"] > 0) & eq_day["rvol20"].notna()]
+    top20_gainers = to_enriched(eq_ord.sort_values("ret_1d_pct", ascending=False).head(20))
+    top20_losers = to_enriched(eq_ord.sort_values("ret_1d_pct", ascending=True).head(20))
+
+    pos_base = to_enriched(
+        eq_ord[(eq_ord["ret_1d_pct"] > 0) & eq_ord["rvol20"].notna()]
         .sort_values(["rvol20", "reported_turnover", "symbol"], ascending=[False, False, True])
-        .head(5)[cols]
-        .to_dict("records")
+        .head(5)
     )
-    neg_base = (
-        eq_day[(eq_day["ret_1d_pct"] < 0) & eq_day["rvol20"].notna()]
+    neg_base = to_enriched(
+        eq_ord[(eq_ord["ret_1d_pct"] < 0) & eq_ord["rvol20"].notna()]
         .sort_values(["rvol20", "reported_turnover", "symbol"], ascending=[False, False, True])
-        .head(5)[cols]
-        .to_dict("records")
+        .head(5)
     )
     ca_anomalies = day[day["ca_anomaly_flag"]][
         ["symbol", "series", "prev_close", "close", "ret_1d_pct"]
@@ -539,7 +653,11 @@ def build_latest_session_digest(
 
     bse_latest_summary: dict[str, Any] = {}
     if not bse_df.empty:
-        bse_day = bse_df[(bse_df["trading_date"] == latest_dt) & (bse_df["data_quality_ok"]) & (~bse_df["ca_anomaly_flag"])]
+        bse_day = bse_df[
+            (bse_df["trading_date"] == latest_dt)
+            & (bse_df["data_quality_ok"])
+            & (~bse_df["ca_anomaly_flag"])
+        ]
         bse_latest_summary = {
             "valid_non_ca_rows": int(len(bse_day)),
             "rvol20_populated_rows": int(bse_day["rvol20"].notna().sum()),
@@ -559,18 +677,22 @@ def build_latest_session_digest(
     return sanitize_json(
         {
             "latest_trading_date": latest_dt,
+            "access_metadata_sources": access_meta["sources"],
             "valid_all_series_rows": int(len(day)),
-            "valid_eq_be_non_ca_rows": int(len(eq_day)),
-            "rvol20_populated_eq_be_rows": int(eq_day["rvol20"].notna().sum()),
-            "ma50_populated_eq_be_rows": int(eq_day["ma50"].notna().sum()),
-            "abs_ret_ge_5pct_count": int((eq_day["ret_1d_pct"].abs() >= 5.0).sum()),
-            "rvol20_ge_3_count": int((eq_day["rvol20"] >= 3.0).sum()),
+            "etf_or_non_ordinary_excluded_from_baselines": int(
+                (day["is_eq_be"] & day["is_etf_or_non_ordinary"]).sum()
+            ),
+            "valid_ordinary_eq_be_non_ca_rows": int(len(eq_ord)),
+            "rvol20_populated_ordinary_rows": int(eq_ord["rvol20"].notna().sum()),
+            "ma50_populated_ordinary_rows": int(eq_ord["ma50"].notna().sum()),
+            "abs_ret_ge_5pct_count": int((eq_ord["ret_1d_pct"].abs() >= 5.0).sum()),
+            "rvol20_ge_3_count": int((eq_ord["rvol20"] >= 3.0).sum()),
             "bse_latest_summary": bse_latest_summary,
             "ca_anomalies_quarantined": ca_anomalies,
             "baseline_top5_rvol20_positive": pos_base,
             "baseline_top5_rvol20_negative": neg_base,
-            "top20_gainers_eq_be": top20_gainers,
-            "top20_losers_eq_be": top20_losers,
+            "top20_gainers_ordinary_eq_be": top20_gainers,
+            "top20_losers_ordinary_eq_be": top20_losers,
             "nse_indices_latest": idx_latest[:40],
         }
     )
@@ -629,12 +751,14 @@ def main() -> None:
 
     test_folder_id = find_or_create_folder(token, market_data_id, "Audit_30D_Test")
     hist_files = list_folder_files(token, historical_id)
+    incoming_files = list_folder_files(token, incoming_id)
 
+    access_meta = load_incoming_access_metadata(token, incoming_files)
     idx_df = compute_nse_indices_30d(token, hist_files)
-    nse_df = attach_benchmark_excess(compute_nse_all_series_30d(token, hist_files), idx_df)
+    nse_df = attach_benchmark_excess(compute_nse_all_series_30d(token, hist_files, access_meta), idx_df)
     bse_df = attach_benchmark_excess(compute_bse_30d(token, hist_files), idx_df)
 
-    digest = build_latest_session_digest(nse_df, bse_df, idx_df)
+    digest = build_latest_session_digest(nse_df, bse_df, idx_df, access_meta)
     ledger_audit = audit_research_ledger(token, market_data_id)
 
     for fname, df in [
@@ -655,8 +779,9 @@ def main() -> None:
     summary = sanitize_json(
         {
             "generated_at_ist": datetime.now(IST).isoformat(),
-            "sop_version": "TITAN_V3.0_Rev1_ReferenceA_60d",
+            "sop_version": "TITAN_V3.0_Rev1_ReferenceA_60d_Step1",
             "test_drive_folder": "Market_Data/Audit_30D_Test",
+            "access_metadata_sources": access_meta["sources"],
             "nse_all_series_30d": {
                 "rows": int(len(nse_df)),
                 "unique_dates": int(nse_df["trading_date"].nunique()) if not nse_df.empty else 0,
