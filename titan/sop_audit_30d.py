@@ -1,11 +1,13 @@
-"""TITAN MOMENTUM SOP V3.0 (Rev 1) — Frozen Reference A Math & Record-Contract Engine (Step 2).
-- Validates internal trade dates (DATE1 / TradDt) and rejects duplicate/stale holiday files.
-- Computes Reference A math (ret_1d/2d/3d/5d/20d, RVOL20, deliv_ratio20, MA20/50, 20/50/252d breakouts)
-  with explicit *_na_reason strings for every null metric.
-- Auto-loads optional Incoming reference feeds (ca_feed_*.csv, etf_list_*.csv, symbol_sector_map.csv)
-  with disclosed fallbacks and full backward CA adjustment (price * factor, volume / factor).
+"""TITAN MOMENTUM SOP V3.0 (Rev 1) — Final Hardened Reference A Math & Record-Contract Engine.
+- Uses internal DATE1/TradDt as authoritative trading date with md5Checksum/size duplicate-vs-republish check.
+- Computes all Reference A metrics (ret_1d/2d/3d/5d/20d, RVOL20, deliv_ratio20, MA20/50, 20/50/252d
+  breakouts & breakdowns) with explicit *_na_reason strings for every null numeric field.
+- Resolves ISIN (sec_list -> EQUITY_L -> BSE Bhavcopy cross-match) with isin_na_reason fallback.
+- Auto-loads Incoming reference feeds (ca_feed_*.csv, etf_list_*.csv, symbol_sector_map.csv)
+  with full backward CA adjustment (price * factor, volume / factor) and disclosed fallbacks.
 - Emits run_metadata, declared_universe, 9-route route_coverage (complete=False), band_change_effective_for_session,
-  Research_Ledger carry_forward state, and performs Drive readback verification after upload.
+  deep Research_Ledger carry_forward (nested warnings_audit, pending_by_session_date, stale_pending_count),
+  broad + sectoral indices without truncation, and Drive readback verification.
 - Writes ONLY to Market_Data/Audit_30D_Test on Drive and local audit_30d_output/."""
 from __future__ import annotations
 
@@ -14,7 +16,8 @@ import json
 import math
 import os
 import re
-from datetime import datetime, timedelta, timezone
+from collections import Counter
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +32,6 @@ OUT_DIR.mkdir(exist_ok=True)
 SPECIAL_SESSIONS = {"2026-11-08"}
 CA_ANOMALY_RET_PCT = 35.0
 
-# Tightened fund-only name regex (removed GOLD, SILVER, NIFTY, SENSEX, LIQUID to prevent ordinary-equity false positives)
 ETF_NAME_RE = re.compile(
     r"\b(ETF|BEES|IETF|INDEX\s*FUND|EXCHANGE\s*TRADED|REIT|INVIT|BHARAT\s*BOND)\b",
     re.IGNORECASE,
@@ -38,6 +40,39 @@ ETF_SYM_RE = re.compile(
     r"(BEES|IETF|ETF|LIQUID|LOWVOL|LARGEMID|MAKEINDIA|ELMDIV|MID150|SMALL250|ALPHA50|MOM100|GILT)$",
     re.IGNORECASE,
 )
+
+PRIORITY_INDICES = [
+    "Nifty 50",
+    "Nifty 500",
+    "Nifty 100",
+    "Nifty 200",
+    "NIFTY Midcap 100",
+    "NIFTY Midcap 150",
+    "NIFTY Smallcap 100",
+    "NIFTY Smallcap 250",
+    "NIFTY SME EMERGE",
+    "India VIX",
+    "Nifty Bank",
+    "Nifty Auto",
+    "Nifty Financial Services",
+    "Nifty FMCG",
+    "Nifty IT",
+    "Nifty Media",
+    "Nifty Metal",
+    "Nifty Pharma",
+    "Nifty PSU Bank",
+    "Nifty Private Bank",
+    "Nifty Realty",
+    "Nifty Healthcare Index",
+    "Nifty Consumer Durables",
+    "Nifty Oil & Gas",
+    "Nifty Energy",
+    "Nifty Infrastructure",
+    "Nifty Commodities",
+    "Nifty PSE",
+    "Nifty India Defence",
+    "Nifty Capital Markets",
+]
 
 
 def sanitize_json(obj: Any) -> Any:
@@ -198,6 +233,12 @@ def upload_or_update_file(
     return r.json()["id"]
 
 
+def is_true_duplicate(file_a: dict[str, Any], file_b: dict[str, Any]) -> bool:
+    if file_a.get("md5Checksum") and file_b.get("md5Checksum"):
+        return file_a["md5Checksum"] == file_b["md5Checksum"]
+    return bool(file_a.get("size") and file_a.get("size") == file_b.get("size"))
+
+
 def parse_eod_key(filename: str) -> tuple[str, str] | None:
     m = re.search(r"sec_bhavdata_full_(\d{2})(\d{2})(\d{4})", filename, re.IGNORECASE)
     if m:
@@ -214,6 +255,37 @@ def parse_eod_key(filename: str) -> tuple[str, str] | None:
 def parse_band_change_date(filename: str) -> str | None:
     m = re.search(r"eq_band_changes_(\d{2})(\d{2})(\d{4})", filename, re.IGNORECASE)
     return f"{m.group(3)}-{m.group(2)}-{m.group(1)}" if m else None
+
+
+def parse_checkpoint_date(text: str | None) -> date | None:
+    if not text:
+        return None
+    m_iso = re.search(r"(\d{4})-(\d{2})-(\d{2})", text)
+    if m_iso:
+        try:
+            return date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+        except ValueError:
+            return None
+    m_dmy = re.search(
+        r"(\d{1,2})[- ](Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*[- ]?(\d{2,4})?",
+        text,
+        re.IGNORECASE,
+    )
+    if m_dmy:
+        mon_map = {
+            "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+            "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+        }
+        day = int(m_dmy.group(1))
+        mon = mon_map[m_dmy.group(2).lower()[:3]]
+        yr = int(m_dmy.group(3)) if m_dmy.group(3) else datetime.now(IST).year
+        if yr < 100:
+            yr += 2000
+        try:
+            return date(yr, mon, day)
+        except ValueError:
+            return None
+    return None
 
 
 def normalize_cols(df: pd.DataFrame) -> pd.DataFrame:
@@ -255,9 +327,8 @@ def extract_internal_trade_date(df: pd.DataFrame, date_candidates: list[str]) ->
 
 
 def deduplicate_consecutive_sessions(
-    df: pd.DataFrame, exchange_label: str, rejected_log: list[dict[str, Any]]
+    df: pd.DataFrame, exchange_label: str, integrity_log: dict[str, list[dict[str, Any]]]
 ) -> pd.DataFrame:
-    """Drop stale holiday copies whose closes are >90% identical to the previous session."""
     if df.empty:
         return df
     dates = sorted(df["trading_date"].unique())
@@ -274,11 +345,12 @@ def deduplicate_consecutive_sessions(
                 pct_same = float((prev_valid.loc[common] == cur.loc[common]).mean())
                 if pct_same > 0.90:
                     drop_dates.add(dt)
-                    rejected_log.append(
+                    integrity_log["duplicate_files_skipped"].append(
                         {
                             "exchange": exchange_label,
-                            "rejected_date": dt,
-                            "reason": f"duplicate_session_of_{prev_dt} ({pct_same*100:.2f}% identical closes)",
+                            "skipped_date": dt,
+                            "reason": f"consecutive_duplicate_of_{prev_dt} ({pct_same*100:.2f}% identical closes)",
+                            "content_identical_md5_or_size": False,
                         }
                     )
                     continue
@@ -292,6 +364,9 @@ def load_incoming_reference_data(
     token: str, incoming_files: list[dict[str, Any]]
 ) -> dict[str, Any]:
     sec_file = pick_latest_incoming(incoming_files, r"^sec_list_(\d{2})(\d{2})(\d{4})\.csv$")
+    eq_list_file = next(
+        (f for f in incoming_files if f["name"].upper() == "EQUITY_L.CSV"), None
+    )
     gsm_file = pick_latest_incoming(incoming_files, r"List_of_GSM_Securities_(\d{2})(\d{2})(\d{4})_records\.csv$")
     asm_file = pick_latest_incoming(incoming_files, r"List_of_Short_Term_ASM_Securities_(\d{2})(\d{2})(\d{4})_records\.csv$")
     band_file = pick_latest_incoming(incoming_files, r"^eq_band_changes_(\d{2})(\d{2})(\d{4})\.csv$")
@@ -317,9 +392,23 @@ def load_incoming_reference_data(
                 sec_info[sym] = {
                     "security_name": sec_name,
                     "price_band": band_val,
-                    "isin": isin_val,
+                    "isin": isin_val or None,
                     "is_etf_name": bool(ETF_NAME_RE.search(sec_name)),
                 }
+
+    if eq_list_file:
+        try:
+            edf = normalize_cols(pd.read_csv(io.BytesIO(download_bytes(token, eq_list_file["id"]))))
+            sym_col = pick_col(edf, ["SYMBOL"])
+            isin_col = pick_col(edf, ["ISIN_NUMBER", "ISIN"])
+            if sym_col and isin_col:
+                for _, row in edf.iterrows():
+                    sym = str(row[sym_col]).strip().upper()
+                    isin_val = str(row[isin_col]).strip() if pd.notna(row[isin_col]) else ""
+                    if isin_val:
+                        sec_info.setdefault(sym, {})["isin"] = isin_val
+        except Exception:
+            pass
 
     def load_symbol_set(file_obj: dict[str, Any] | None) -> set[str]:
         if not file_obj:
@@ -383,6 +472,7 @@ def load_incoming_reference_data(
     return {
         "sources": {
             "sec_list": sec_file["name"] if sec_file else None,
+            "equity_l_isin_list": eq_list_file["name"] if eq_list_file else None,
             "gsm_list": gsm_file["name"] if gsm_file else None,
             "st_asm_list": asm_file["name"] if asm_file else None,
             "eq_band_changes": band_file["name"] if band_file else None,
@@ -398,14 +488,13 @@ def load_incoming_reference_data(
         "official_etfs": official_etfs,
         "ca_events": ca_events,
         "sector_map_df": sector_map_df,
+        "bse_isin_map": {},
     }
 
 
 def apply_backward_ca_adjustments(
     df: pd.DataFrame, ca_events: list[dict[str, Any]]
 ) -> tuple[pd.DataFrame, int]:
-    """SOP Ref A: Backward-adjust OHLC (* price_factor) and volume (/ price_factor) for dates < ex_date,
-    plus prev_close on ex_date so multi-day returns, MAs, breakouts, and RVOL20 stay consistent."""
     out = df.copy()
     out["ca_adjusted"] = False
     out["ca_note"] = None
@@ -421,7 +510,6 @@ def apply_backward_ca_adjustments(
         if not sym_mask.any():
             continue
 
-        # Adjust prev_close on ex_date
         ex_mask = sym_mask & (out["trading_date"] == ex_dt)
         if ex_mask.any():
             out.loc[ex_mask, "prev_close"] = out.loc[ex_mask, "prev_close"] * fac
@@ -430,7 +518,6 @@ def apply_backward_ca_adjustments(
             out.loc[ex_mask, "ca_source"] = ev["source_url"]
             applied_count += 1
 
-        # Backward-adjust all sessions strictly before ex_date
         prior_mask = sym_mask & (out["trading_date"] < ex_dt)
         if prior_mask.any():
             for pcol in ["prev_close", "open", "high", "low", "close"]:
@@ -459,7 +546,6 @@ def apply_reference_a_equity_math(df: pd.DataFrame, group_cols: list[str]) -> pd
     df["gap_pct"] = np.where(df["prev_close"] > 0, 100.0 * (df["open"] / df["prev_close"] - 1.0), np.nan)
     df["open_to_close_pct"] = np.where(df["open"] > 0, 100.0 * (df["close"] / df["open"] - 1.0), np.nan)
 
-    # Disclosed 35% backstop applies ONLY when not already CA-adjusted
     df["ca_anomaly_flag"] = (df["ret_1d_pct"].abs() >= CA_ANOMALY_RET_PCT) & (~df["ca_adjusted"])
     df["ca_status"] = np.where(
         df["ca_adjusted"],
@@ -537,8 +623,14 @@ def apply_reference_a_equity_math(df: pd.DataFrame, group_cols: list[str]) -> pd
             df["deliv_qty_ma20_prior"] > 0, df["deliv_qty"] / df["deliv_qty_ma20_prior"], np.nan
         )
 
-    # Explicit SOP Ref A "N/A with reasons" strings
     hist_cnt = df["available_history_sessions"].fillna(0).astype(int)
+    for h, req in [("2d", 3), ("3d", 4), ("5d", 6), ("20d", 21)]:
+        df[f"ret_{h}_na_reason"] = np.where(
+            df[f"ret_{h}_pct"].notna(),
+            None,
+            f"fewer than {req} sessions of history (" + hist_cnt.astype(str) + " available)",
+        )
+
     df["rvol20_na_reason"] = np.where(
         df["rvol20"].notna(),
         None,
@@ -562,13 +654,13 @@ def apply_reference_a_equity_math(df: pd.DataFrame, group_cols: list[str]) -> pd
         None,
         "fewer than 50 normal sessions (" + hist_cnt.astype(str) + " available)",
     )
-    df["ret_20d_na_reason"] = np.where(
-        df["ret_20d_pct"].notna(),
-        None,
-        "fewer than 21 sessions of history (" + hist_cnt.astype(str) + " available)",
-    )
     df["breakout_52w_na_reason"] = np.where(
         df["prior_high_252d"].notna(),
+        None,
+        "fewer than 252 prior normal sessions (" + hist_cnt.astype(str) + " available)",
+    )
+    df["breakdown_52w_na_reason"] = np.where(
+        df["prior_low_252d"].notna(),
         None,
         "fewer than 252 prior normal sessions (" + hist_cnt.astype(str) + " available)",
     )
@@ -619,7 +711,6 @@ def attach_benchmark_and_sector_excess(
             out[f"excess_{prefix}_{h}_pct"] = (out[f"ret_{h}_pct"] - out[f"_{prefix}_{h}"]).round(4)
         out = out.drop(columns=[f"_{prefix}_1d", f"_{prefix}_2d", f"_{prefix}_3d", f"_{prefix}_5d", f"_{prefix}_20d"])
 
-    # Sector excess via left join (never drops unmapped stocks)
     if not sector_map_df.empty:
         out = out.merge(sector_map_df, on="symbol", how="left")
         sec_idx = idx_df[
@@ -654,41 +745,66 @@ def compute_nse_all_series_30d(
     token: str,
     hist_files: list[dict[str, Any]],
     ref_data: dict[str, Any],
-    rejected_log: list[dict[str, Any]],
+    integrity_log: dict[str, list[dict[str, Any]]],
 ) -> tuple[pd.DataFrame, int]:
-    by_date = {
+    by_fname = {
         key[1]: f
         for f in hist_files
         if (key := parse_eod_key(f["name"])) and key[0] == "nse_bhavcopy"
     }
-    sorted_dates = sorted(by_date.keys())
-    selected_dates = sorted_dates[-70:]
-    frames: list[pd.DataFrame] = []
-    seen_internal_dates: set[str] = set()
+    selected_dates = sorted(by_fname.keys())[-70:]
+    by_trade_date: dict[str, tuple[dict[str, Any], pd.DataFrame]] = {}
 
     for fname_dt in selected_dates:
-        fobj = by_date[fname_dt]
+        fobj = by_fname[fname_dt]
         raw = download_bytes(token, fobj["id"])
         df = normalize_cols(pd.read_csv(io.BytesIO(raw)))
 
         internal_dt = extract_internal_trade_date(df, ["DATE1", "TRADDT", "TIMESTAMP"])
         effective_dt = internal_dt or fname_dt
-        if internal_dt and internal_dt != fname_dt:
-            rejected_log.append(
-                {
-                    "exchange": "NSE",
-                    "file": fobj["name"],
-                    "filename_date": fname_dt,
-                    "internal_date": internal_dt,
-                    "reason": "filename_date_mismatch_internal_DATE1",
-                }
-            )
-            if internal_dt in seen_internal_dates:
-                continue
-        if effective_dt in seen_internal_dates:
-            continue
-        seen_internal_dates.add(effective_dt)
 
+        if effective_dt in by_trade_date:
+            existing_fobj, _ = by_trade_date[effective_dt]
+            if is_true_duplicate(existing_fobj, fobj):
+                integrity_log["duplicate_files_skipped"].append(
+                    {
+                        "exchange": "NSE",
+                        "file": fobj["name"],
+                        "date1": effective_dt,
+                        "reason": "DATE1 already loaded; content identical (md5Checksum/size match)",
+                        "content_identical_md5_or_size": True,
+                    }
+                )
+                continue
+            else:
+                if fobj.get("modifiedTime", "") > existing_fobj.get("modifiedTime", ""):
+                    integrity_log["date_republished"].append(
+                        {
+                            "exchange": "NSE",
+                            "date1": effective_dt,
+                            "kept": fobj["name"],
+                            "superseded": existing_fobj["name"],
+                            "reason": "same DATE1; content differs (exchange revision); later modifiedTime wins",
+                        }
+                    )
+                    by_trade_date[effective_dt] = (fobj, df)
+                else:
+                    integrity_log["date_republished"].append(
+                        {
+                            "exchange": "NSE",
+                            "date1": effective_dt,
+                            "kept": existing_fobj["name"],
+                            "superseded": fobj["name"],
+                            "reason": "same DATE1; content differs (exchange revision); earlier modifiedTime skipped",
+                        }
+                    )
+                continue
+
+        by_trade_date[effective_dt] = (fobj, df)
+
+    frames: list[pd.DataFrame] = []
+    for effective_dt in sorted(by_trade_date.keys()):
+        _, df = by_trade_date[effective_dt]
         sym_col = pick_col(df, ["SYMBOL", "TCKRSYMB", "SECURITY_SYMBOL"])
         ser_col = pick_col(df, ["SERIES", "SCTYSRS"])
         prev_col = pick_col(df, ["PREV_CLOSE", "PRVSCLSGPRIC"])
@@ -732,7 +848,7 @@ def compute_nse_all_series_30d(
     if not frames:
         return pd.DataFrame(), 0
 
-    raw_all = deduplicate_consecutive_sessions(pd.concat(frames, ignore_index=True), "NSE", rejected_log)
+    raw_all = deduplicate_consecutive_sessions(pd.concat(frames, ignore_index=True), "NSE", integrity_log)
     adj_all, ca_applied = apply_backward_ca_adjustments(raw_all, ref_data["ca_events"])
     all_df = apply_reference_a_equity_math(adj_all, ["symbol", "series"])
 
@@ -756,29 +872,36 @@ def compute_bse_30d(
     token: str,
     hist_files: list[dict[str, Any]],
     ref_data: dict[str, Any],
-    rejected_log: list[dict[str, Any]],
+    integrity_log: dict[str, list[dict[str, Any]]],
 ) -> pd.DataFrame:
-    by_date = {
+    by_fname = {
         key[1]: f
         for f in hist_files
         if (key := parse_eod_key(f["name"])) and key[0] == "bse_bhavcopy"
     }
-    sorted_dates = sorted(by_date.keys())
-    selected_dates = sorted_dates[-70:]
-    frames: list[pd.DataFrame] = []
-    seen_internal_dates: set[str] = set()
+    selected_dates = sorted(by_fname.keys())[-70:]
+    by_trade_date: dict[str, tuple[dict[str, Any], pd.DataFrame]] = {}
 
     for fname_dt in selected_dates:
-        fobj = by_date[fname_dt]
+        fobj = by_fname[fname_dt]
         raw = download_bytes(token, fobj["id"])
         df = normalize_cols(pd.read_csv(io.BytesIO(raw)))
 
         internal_dt = extract_internal_trade_date(df, ["TRADDT", "BIZDT", "DATE1"])
         effective_dt = internal_dt or fname_dt
-        if effective_dt in seen_internal_dates:
-            continue
-        seen_internal_dates.add(effective_dt)
 
+        if effective_dt in by_trade_date:
+            existing_fobj, _ = by_trade_date[effective_dt]
+            if is_true_duplicate(existing_fobj, fobj):
+                continue
+            if fobj.get("modifiedTime", "") > existing_fobj.get("modifiedTime", ""):
+                by_trade_date[effective_dt] = (fobj, df)
+            continue
+        by_trade_date[effective_dt] = (fobj, df)
+
+    frames: list[pd.DataFrame] = []
+    for effective_dt in sorted(by_trade_date.keys()):
+        _, df = by_trade_date[effective_dt]
         sym_col = pick_col(df, ["TCKRSYMB", "SYMBOL", "SC_NAME"])
         isin_col = pick_col(df, ["ISIN"])
         ser_col = pick_col(df, ["SCTYSRS", "SERIES", "SC_GROUP"])
@@ -814,7 +937,7 @@ def compute_bse_30d(
     if not frames:
         return pd.DataFrame()
 
-    raw_all = deduplicate_consecutive_sessions(pd.concat(frames, ignore_index=True), "BSE", rejected_log)
+    raw_all = deduplicate_consecutive_sessions(pd.concat(frames, ignore_index=True), "BSE", integrity_log)
     adj_all, _ = apply_backward_ca_adjustments(raw_all, ref_data["ca_events"])
     all_df = apply_reference_a_equity_math(adj_all, ["symbol", "series"])
 
@@ -891,6 +1014,9 @@ def enrich_access_record(rec: dict[str, Any], ref_data: dict[str, Any]) -> dict[
     is_st_asm = sym in ref_data["st_asm_symbols"]
     band_changed = sym in ref_data["band_changed_symbols"]
 
+    isin_val = info.get("isin") or ref_data["bse_isin_map"].get(sym) or None
+    isin_na_reason = None if isin_val else "not found in sec_list, EQUITY_L, or BSE Bhavcopy cross-match"
+
     notes: list[str] = []
     if series == "BE":
         notes.append("Trade-for-Trade (BE)")
@@ -910,7 +1036,8 @@ def enrich_access_record(rec: dict[str, Any], ref_data: dict[str, Any]) -> dict[
     else:
         status = "Unknown"
 
-    rec["isin"] = info.get("isin") or None
+    rec["isin"] = isin_val
+    rec["isin_na_reason"] = isin_na_reason
     rec["price_band"] = band
     rec["is_gsm"] = is_gsm
     rec["is_st_asm"] = is_st_asm
@@ -924,7 +1051,8 @@ def enrich_access_record(rec: dict[str, Any], ref_data: dict[str, Any]) -> dict[
 
 
 def load_research_ledger_continuity(token: str) -> dict[str, Any]:
-    """SOP §1 p.2: Actually load the most recent TITAN_V3.0_*.json and extract carry-forward state."""
+    """SOP §1 p.2, §3 p.4, §6 p.7: Load latest TITAN_V3.0_*.json, extract nested open_warnings,
+    pending_by_session_date, and stale_pending_count."""
     q = "name contains 'Research_Ledger' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
     r = requests.get(
         "https://www.googleapis.com/drive/v3/files",
@@ -956,8 +1084,77 @@ def load_research_ledger_continuity(token: str) -> dict[str, Any]:
 
     headlines = raw.get("headlines") or raw.get("headline") or []
     flagged = raw.get("flagged_cards") or raw.get("flagged") or []
+    developing = raw.get("developing") or []
     pending = raw.get("pending") or []
-    open_warnings = raw.get("open_warnings") or []
+
+    promoted_warnings: list[dict[str, Any]] = []
+    raw_warning_count = 0
+
+    top_w = raw.get("open_warnings") or []
+    if isinstance(top_w, list):
+        for w in top_w:
+            raw_warning_count += 1
+            promoted_warnings.append({"source_path": "top_level.open_warnings", "warning": w})
+
+    for section_name, cards in [
+        ("headlines", headlines),
+        ("flagged_cards", flagged),
+        ("developing", developing),
+    ]:
+        if not isinstance(cards, list):
+            continue
+        for card in cards:
+            if not isinstance(card, dict):
+                continue
+            sym = str(card.get("symbol") or card.get("ticker") or card.get("issuer") or "UNKNOWN").upper()
+            for wkey in ["open_warnings", "warnings"]:
+                wval = card.get(wkey)
+                if isinstance(wval, list):
+                    for w in wval:
+                        if w:
+                            raw_warning_count += 1
+                            promoted_warnings.append(
+                                {"symbol": sym, "source_path": f"{section_name}.{wkey}", "warning": w}
+                            )
+                elif isinstance(wval, str) and wval.strip():
+                    raw_warning_count += 1
+                    promoted_warnings.append(
+                        {"symbol": sym, "source_path": f"{section_name}.{wkey}", "warning": wval.strip()}
+                    )
+
+    today_ist = datetime.now(IST).date()
+    pending_by_date: Counter[str] = Counter()
+    stale_items: list[dict[str, Any]] = []
+    upcoming_count = 0
+
+    if isinstance(pending, list):
+        for p in pending:
+            if not isinstance(p, dict):
+                continue
+            eid = str(p.get("event_id") or "")
+            pt = str(p.get("public_time") or "")
+            m1 = re.search(r"(\d{4})(\d{2})(\d{2})", eid)
+            m2 = re.search(r"(\d{4}-\d{2}-\d{2})", pt)
+            if m2:
+                pending_by_date[m2.group(1)] += 1
+            elif m1:
+                pending_by_date[f"{m1.group(1)}-{m1.group(2)}-{m1.group(3)}"] += 1
+            else:
+                pending_by_date["unknown_date"] += 1
+
+            cp_date = parse_checkpoint_date(p.get("next_checkpoint"))
+            if cp_date is not None and cp_date < today_ist:
+                stale_items.append(
+                    {
+                        "event_id": p.get("event_id"),
+                        "issuer": p.get("issuer"),
+                        "next_checkpoint": p.get("next_checkpoint"),
+                        "checkpoint_date_parsed": cp_date.isoformat(),
+                        "days_overdue": (today_ist - cp_date).days,
+                    }
+                )
+            else:
+                upcoming_count += 1
 
     def extract_syms(items: Any) -> list[str]:
         if not isinstance(items, list):
@@ -977,10 +1174,24 @@ def load_research_ledger_continuity(token: str) -> dict[str, Any]:
         "last_run_target_session": raw.get("target_session"),
         "headline_symbols": extract_syms(headlines),
         "flagged_symbols": extract_syms(flagged),
-        "open_warnings_count": len(open_warnings) if isinstance(open_warnings, list) else 0,
-        "open_warnings": open_warnings[:25] if isinstance(open_warnings, list) else [],
+        "open_warnings_count": len(promoted_warnings),
+        "open_warnings": promoted_warnings[:50],
+        "warnings_audit": {
+            "looked_at_paths": [
+                "top_level.open_warnings",
+                "headlines[*].open_warnings|warnings",
+                "flagged_cards[*].open_warnings|warnings",
+                "developing[*].open_warnings|warnings",
+            ],
+            "raw_warning_entries_found": raw_warning_count,
+            "warnings_promoted_to_carry_forward": len(promoted_warnings),
+            "mismatch_flag": raw_warning_count != len(promoted_warnings),
+        },
         "pending_total_count": len(pending) if isinstance(pending, (list, dict)) else 0,
-        "pending_sample": pending[:10] if isinstance(pending, list) else [],
+        "stale_pending_count": len(stale_items),
+        "upcoming_or_unparsed_pending_count": upcoming_count,
+        "pending_by_session_date": dict(sorted(pending_by_date.items(), reverse=True)),
+        "stale_pending_sample": stale_items[:15],
     }
 
 
@@ -1015,7 +1226,7 @@ def build_route_coverage(
                 "status": "Done" if md_ok else "Unavailable",
                 "source": "NSE + BSE bhavcopies",
                 "window": "20/50/252 sessions (60-session archive: 52w marked null with history count)",
-                "scope": "breakouts, MAs, close location, giveback per Reference A",
+                "scope": "breakouts, breakdowns, MAs, close location, giveback per Reference A",
             },
         },
         "company_evidence": {
@@ -1074,7 +1285,6 @@ def build_route_coverage(
 def verify_drive_readback(
     token: str, file_id: str, local_digest: dict[str, Any]
 ) -> dict[str, Any]:
-    """SOP §5 p.6: Read persisted JSON back from Drive and diff key fields; fail loudly on mismatch."""
     remote = json.loads(download_bytes(token, file_id).decode("utf-8"))
     checks = {
         "run_id_match": remote.get("run_metadata", {}).get("run_id")
@@ -1083,6 +1293,9 @@ def verify_drive_readback(
         == local_digest.get("latest_trading_date"),
         "route_complete_flag_match": remote.get("route_coverage", {}).get("summary", {}).get("complete")
         == local_digest.get("route_coverage", {}).get("summary", {}).get("complete"),
+        "warnings_audit_clean": not remote.get("carry_forward", {})
+        .get("warnings_audit", {})
+        .get("mismatch_flag", False),
         "top20_gainers_set_match": {
             (r["symbol"], r["series"]) for r in remote.get("top20_gainers_ordinary_eq_be", [])
         }
@@ -1112,7 +1325,7 @@ def build_latest_session_digest(
     idx_df: pd.DataFrame,
     ref_data: dict[str, Any],
     carry_forward: dict[str, Any],
-    rejected_log: list[dict[str, Any]],
+    integrity_log: dict[str, list[dict[str, Any]]],
     ca_applied: int,
 ) -> dict[str, Any]:
     if nse_df.empty:
@@ -1127,7 +1340,10 @@ def build_latest_session_digest(
 
     cols = [
         "symbol", "series", "available_history_sessions", "close",
-        "ret_1d_pct", "ret_2d_pct", "ret_3d_pct", "ret_5d_pct", "ret_20d_pct", "ret_20d_na_reason",
+        "ret_1d_pct", "ret_2d_pct", "ret_2d_na_reason",
+        "ret_3d_pct", "ret_3d_na_reason",
+        "ret_5d_pct", "ret_5d_na_reason",
+        "ret_20d_pct", "ret_20d_na_reason",
         "excess_nifty50_1d_pct", "excess_nifty500_1d_pct",
         "sector_index_name", "excess_sector_1d_pct", "sector_na_reason",
         "gap_pct", "open_to_close_pct", "close_location", "close_location_na_reason",
@@ -1135,7 +1351,8 @@ def build_latest_session_digest(
         "deliv_pct", "deliv_pct_na_reason", "reported_turnover",
         "ma20", "ma20_na_reason", "ma50", "ma50_na_reason",
         "is_breakout_20d", "is_breakout_50d", "is_breakout_52w", "breakout_52w_na_reason",
-        "is_breakdown_20d", "is_breakdown_50d", "ca_adjusted", "ca_status", "ca_note",
+        "is_breakdown_20d", "is_breakdown_50d", "is_breakdown_52w", "breakdown_52w_na_reason",
+        "ca_adjusted", "ca_status", "ca_note",
     ]
     cols = [c for c in cols if c in eq_ord.columns]
 
@@ -1183,15 +1400,16 @@ def build_latest_session_digest(
             "ma50_populated_rows": int(bse_day["ma50"].notna().sum()),
         }
 
-    idx_latest = []
+    broad_and_sectoral_indices: list[dict[str, Any]] = []
     if not idx_df.empty:
-        idx_latest = (
-            idx_df[idx_df["trading_date"] == latest_dt][
-                ["index_name", "close", "ret_1d_pct", "ret_2d_pct", "ret_3d_pct", "ret_5d_pct", "ret_20d_pct"]
-            ]
-            .dropna(subset=["ret_1d_pct"])
-            .to_dict("records")
-        )
+        idx_day = idx_df[idx_df["trading_date"] == latest_dt].dropna(subset=["ret_1d_pct"])
+        priority_lower = {name.lower(): i for i, name in enumerate(PRIORITY_INDICES)}
+        idx_day = idx_day.copy()
+        idx_day["_prio"] = idx_day["index_name"].str.lower().map(priority_lower)
+        pri_df = idx_day[idx_day["_prio"].notna()].sort_values("_prio")
+        broad_and_sectoral_indices = pri_df[
+            ["index_name", "close", "ret_1d_pct", "ret_2d_pct", "ret_3d_pct", "ret_5d_pct", "ret_20d_pct"]
+        ].to_dict("records")
 
     return sanitize_json(
         {
@@ -1235,7 +1453,9 @@ def build_latest_session_digest(
                 "quarantined_unadjusted_latest_day": len(ca_anomalies),
             },
             "data_integrity": {
-                "duplicate_or_mismatched_files_rejected": rejected_log,
+                "authoritative_date_rule": "internal DATE1/TradDt used; md5Checksum/size verified to separate true duplicates from exchange revisions",
+                "duplicate_files_skipped": integrity_log["duplicate_files_skipped"],
+                "date_republished": integrity_log["date_republished"],
                 "band_change_effective_for_session": ref_data["band_change_effective_date"],
             },
             "carry_forward": carry_forward,
@@ -1252,7 +1472,7 @@ def build_latest_session_digest(
             "baseline_top5_rvol20_negative": neg_base,
             "top20_gainers_ordinary_eq_be": top20_gainers,
             "top20_losers_ordinary_eq_be": top20_losers,
-            "nse_indices_latest": idx_latest[:40],
+            "broad_and_sectoral_indices_latest": broad_and_sectoral_indices,
         }
     )
 
@@ -1269,19 +1489,29 @@ def main() -> None:
     hist_files = list_folder_files(token, historical_id)
     incoming_files = list_folder_files(token, incoming_id)
 
-    rejected_log: list[dict[str, Any]] = []
+    integrity_log: dict[str, list[dict[str, Any]]] = {
+        "duplicate_files_skipped": [],
+        "date_republished": [],
+    }
     ref_data = load_incoming_reference_data(token, incoming_files)
     idx_df = compute_nse_indices_30d(token, hist_files)
 
-    nse_raw, ca_applied = compute_nse_all_series_30d(token, hist_files, ref_data, rejected_log)
+    bse_df_raw = compute_bse_30d(token, hist_files, ref_data, integrity_log)
+    if not bse_df_raw.empty and "isin" in bse_df_raw.columns:
+        valid_bse_isin = bse_df_raw[bse_df_raw["isin"].astype(str).str.startswith("IN")]
+        ref_data["bse_isin_map"] = (
+            valid_bse_isin.drop_duplicates(subset=["symbol"], keep="last")
+            .set_index(valid_bse_isin["symbol"].str.upper())["isin"]
+            .to_dict()
+        )
+
+    nse_raw, ca_applied = compute_nse_all_series_30d(token, hist_files, ref_data, integrity_log)
     nse_df = attach_benchmark_and_sector_excess(nse_raw, idx_df, ref_data["sector_map_df"])
-    bse_df = attach_benchmark_and_sector_excess(
-        compute_bse_30d(token, hist_files, ref_data, rejected_log), idx_df, ref_data["sector_map_df"]
-    )
+    bse_df = attach_benchmark_and_sector_excess(bse_df_raw, idx_df, ref_data["sector_map_df"])
 
     carry_forward = load_research_ledger_continuity(token)
     digest = build_latest_session_digest(
-        nse_df, bse_df, idx_df, ref_data, carry_forward, rejected_log, ca_applied
+        nse_df, bse_df, idx_df, ref_data, carry_forward, integrity_log, ca_applied
     )
 
     for fname, df in [
@@ -1299,20 +1529,21 @@ def main() -> None:
         token, test_folder_id, "sop_v3_latest_session_digest.json", digest_bytes, "application/json"
     )
 
-    # Mandatory Drive Readback Verification (SOP §5 p.6)
     readback = verify_drive_readback(token, digest_file_id, digest)
 
     summary = sanitize_json(
         {
             "generated_at_ist": datetime.now(IST).isoformat(),
-            "sop_version": "TITAN_V3.0_Rev1_Step2_Frozen",
+            "sop_version": "TITAN_V3.0_Rev1_Final",
             "test_drive_folder": "Market_Data/Audit_30D_Test",
             "readback_verification": readback,
-            "duplicate_or_mismatched_files_rejected": rejected_log,
+            "duplicate_files_skipped": integrity_log["duplicate_files_skipped"],
+            "date_republished": integrity_log["date_republished"],
             "route_coverage_summary": digest.get("route_coverage", {}).get("summary", {}),
             "ca_feed_status": digest.get("ca_feed_status", {}),
-            "carry_forward_loaded": carry_forward.get("loaded", False),
-            "carry_forward_last_file": carry_forward.get("last_run_file"),
+            "carry_forward_warnings_audit": carry_forward.get("warnings_audit", {}),
+            "carry_forward_stale_pending_count": carry_forward.get("stale_pending_count", 0),
+            "carry_forward_pending_by_session_date": carry_forward.get("pending_by_session_date", {}),
             "nse_all_series_30d": {
                 "rows": int(len(nse_df)),
                 "unique_dates": int(nse_df["trading_date"].nunique()) if not nse_df.empty else 0,
