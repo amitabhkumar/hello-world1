@@ -1,12 +1,12 @@
-name: Backfill Market_Data Historical (45 Trading Days)
+name: Backfill Market_Data Historical (60 Sessions)
 
 on:
   workflow_dispatch:
     inputs:
-      trading_days:
-        description: "Number of recent NSE/BSE trading days to backfill"
+      target_sessions:
+        description: "Number of trading sessions to backfill"
         required: true
-        default: "45"
+        default: "60"
 
 jobs:
   backfill:
@@ -17,15 +17,16 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install requests
-      - name: Download & upload 45 trading days to Market_Data/Historical
+      - name: Backfill missing Historical files up to 60 sessions
         env:
           GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
           GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
           GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
           GDRIVE_INCOMING_FOLDER_ID: ${{ secrets.GDRIVE_INCOMING_FOLDER_ID }}
-          TRADING_DAYS: ${{ github.event.inputs.trading_days || '45' }}
-        run: python titan/backfill_historical.py
+          TARGET_SESSIONS: ${{ github.event.inputs.target_sessions || '60' }}
+          END_DATE: "2026-11-27"
+        run: python -u titan/backfill_historical.py
       - uses: actions/upload-artifact@v4
         with:
-          name: historical-backfill-manifest
-          path: historical_output/
+          name: backfill-60d-summary
+          path: backfill_output/
