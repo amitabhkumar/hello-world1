@@ -1,0 +1,25 @@
+name: Fetch SOP V3 Reference Data (ISIN, Sector Map, ETF, CA)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  fetch-ref-data:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install requests pandas
+      - name: Fetch reference data into Market_Data/Incoming
+        env:
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          GDRIVE_INCOMING_FOLDER_ID: ${{ secrets.GDRIVE_INCOMING_FOLDER_ID }}
+        run: python -u titan/fetch_reference_data.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sop-v3-ref-data-summary
+          path: ref_data_output/
