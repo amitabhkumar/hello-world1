@@ -1,14 +1,16 @@
-"""SOP V3.0 (Rev 1) 30-day Reference A Math Engine & Research Ledger Audit.
+"""TITAN MOMENTUM SOP V3.0 (Rev 1) — Reference A Math Engine & Ledger Audit (60-Session Edition).
 - Ingests ALL NSE Bhavcopy series (tagged, never dropped), BSE Bhavcopies, and NSE Index closes.
-- Enforces exact Reference A formulas (prior 20 normal sessions excluding signal day for RVOL20/breakouts,
-  min_periods=20, OHLC integrity checks, special-session exclusion, CA anomaly flags).
-- Generates a compact latest-session JSON digest (Top-20 movers, Top-5 RVOL20 baseline, index returns)
-  for low-token ChatGPT consumption.
+- Fixes RVOL20 special-session bug by rolling strictly over normal comparable sessions.
+- Computes Reference A metrics: ret_1d/3d/5d/20d, gap_pct, open_to_close_pct, close_location,
+  high_to_close_giveback_pct, RVOL20, deliv_ratio20, MA20/MA50, 20/50-session breakouts,
+  Nifty 50 & Nifty 500 benchmark excess, available_history_sessions, and CA anomaly flags.
+- Outputs a compact, valid JSON digest (sop_v3_latest_session_digest.json) for low-token LLM use.
 - Writes ONLY to Market_Data/Audit_30D_Test on Drive and local audit_30d_output/."""
 from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import re
 from datetime import datetime, timedelta, timezone
@@ -23,9 +25,19 @@ IST = timezone(timedelta(hours=5, minutes=30))
 OUT_DIR = Path("audit_30d_output")
 OUT_DIR.mkdir(exist_ok=True)
 
-# Shortened/special sessions excluded from normal 20-session baselines (Reference A)
 SPECIAL_SESSIONS = {"2026-11-08"}
-CA_ANOMALY_RET_PCT = 35.0  # Quarantine threshold for potential unadjusted split/bonus
+CA_ANOMALY_RET_PCT = 35.0
+
+
+def sanitize_json(obj: Any) -> Any:
+    """Convert NaN/Inf floats to None for strict JSON compliance."""
+    if isinstance(obj, float):
+        return None if (math.isnan(obj) or math.isinf(obj)) else obj
+    if isinstance(obj, dict):
+        return {k: sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [sanitize_json(v) for v in obj]
+    return obj
 
 
 def get_drive_token() -> str:
@@ -79,10 +91,7 @@ def find_or_create_folder(token: str, parent_id: str, folder_name: str) -> str:
         return existing
     r = requests.post(
         "https://www.googleapis.com/drive/v3/files",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
         json={
             "name": folder_name,
             "mimeType": "application/vnd.google-apps.folder",
@@ -200,11 +209,10 @@ def pick_col(df: pd.DataFrame, candidates: list[str]) -> str | None:
 
 
 def apply_reference_a_equity_math(df: pd.DataFrame, group_cols: list[str]) -> pd.DataFrame:
-    """Apply exact SOP V3 Reference A calculations and integrity checks."""
-    df = df.sort_values(group_cols + ["trading_date"]).copy()
+    """Apply exact SOP V3 Reference A calculations over normal comparable sessions."""
+    df = df.sort_values(group_cols + ["trading_date"]).reset_index(drop=True)
     df["is_special_session"] = df["trading_date"].isin(SPECIAL_SESSIONS)
 
-    # Reference A Data Checks: positive prices, L <= min(O,C) <= max(O,C) <= H, volume >= 0
     pos_prices = (
         (df["open"] > 0) & (df["high"] > 0) & (df["low"] > 0) & (df["close"] > 0) & (df["prev_close"] > 0)
     )
@@ -214,13 +222,11 @@ def apply_reference_a_equity_math(df: pd.DataFrame, group_cols: list[str]) -> pd
     vol_ok = df["volume"] >= 0
     df["data_quality_ok"] = (pos_prices & range_ok & vol_ok).fillna(False)
 
-    # Repricing / gap / post-open (raw)
     df["ret_1d_pct"] = np.where(df["prev_close"] > 0, 100.0 * (df["close"] / df["prev_close"] - 1.0), np.nan)
     df["gap_pct"] = np.where(df["prev_close"] > 0, 100.0 * (df["open"] / df["prev_close"] - 1.0), np.nan)
     df["open_to_close_pct"] = np.where(df["open"] > 0, 100.0 * (df["close"] / df["open"] - 1.0), np.nan)
     df["ca_anomaly_flag"] = df["ret_1d_pct"].abs() >= CA_ANOMALY_RET_PCT
 
-    # Range / giveback / turnover
     hl_range = df["high"] - df["low"]
     df["close_location"] = np.where(hl_range > 0, (df["close"] - df["low"]) / hl_range, np.nan)
     df["high_to_close_giveback_pct"] = np.where(
@@ -228,58 +234,102 @@ def apply_reference_a_equity_math(df: pd.DataFrame, group_cols: list[str]) -> pd
     )
     df["turnover_proxy"] = (df["close"] * df["volume"]).round(2)
 
-    # Normal-session-only series for prior 20-session baselines (excluding signal day)
-    df["_vol_norm"] = np.where(~df["is_special_session"] & df["data_quality_ok"], df["volume"], np.nan)
-    df["_high_norm"] = np.where(~df["is_special_session"] & df["data_quality_ok"], df["high"], np.nan)
-    df["_low_norm"] = np.where(~df["is_special_session"] & df["data_quality_ok"], df["low"], np.nan)
+    g_all = df.groupby(group_cols, group_keys=False)
+    df["ret_3d_pct"] = g_all["close"].pct_change(3).mul(100)
+    df["ret_5d_pct"] = g_all["close"].pct_change(5).mul(100)
+    df["ret_20d_pct"] = g_all["close"].pct_change(20).mul(100)
 
-    g = df.groupby(group_cols, group_keys=False)
+    # Filter to normal, valid sessions BEFORE rolling so special sessions never poison windows
+    norm_mask = (~df["is_special_session"]) & df["data_quality_ok"]
+    norm = df.loc[norm_mask, group_cols + ["trading_date", "close", "high", "low", "volume"]].copy()
+    has_deliv = "deliv_qty" in df.columns
+    if has_deliv:
+        norm["deliv_qty"] = df.loc[norm_mask, "deliv_qty"]
 
-    # Prior 20 normal sessions EXCLUDING signal day (min_periods=20 per Reference A)
-    df["vol_ma20_prior"] = g["_vol_norm"].transform(lambda s: s.shift(1).rolling(20, min_periods=20).mean())
-    df["rvol20"] = np.where(df["vol_ma20_prior"] > 0, df["volume"] / df["vol_ma20_prior"], np.nan)
+    g_norm = norm.groupby(group_cols, group_keys=False)
+    norm["available_history_sessions"] = g_norm.cumcount() + 1
 
-    df["prior_high_20d"] = g["_high_norm"].transform(lambda s: s.shift(1).rolling(20, min_periods=20).max())
-    df["prior_low_20d"] = g["_low_norm"].transform(lambda s: s.shift(1).rolling(20, min_periods=20).min())
-    df["is_breakout_20d"] = (df["close"] > df["prior_high_20d"]).fillna(False)
-    df["is_breakdown_20d"] = (df["close"] < df["prior_low_20d"]).fillna(False)
+    norm["vol_ma20_prior"] = g_norm["volume"].transform(lambda s: s.shift(1).rolling(20, min_periods=20).mean())
+    norm["prior_high_20d"] = g_norm["high"].transform(lambda s: s.shift(1).rolling(20, min_periods=20).max())
+    norm["prior_low_20d"] = g_norm["low"].transform(lambda s: s.shift(1).rolling(20, min_periods=20).min())
+    norm["ma20"] = g_norm["close"].transform(lambda s: s.rolling(20, min_periods=20).mean())
 
-    # MA20: simple mean INCLUDING signal close (Reference A)
-    df["ma20"] = g["close"].transform(lambda s: s.rolling(20, min_periods=20).mean())
-    df["ma20_dist_pct"] = np.where(df["ma20"] > 0, 100.0 * (df["close"] / df["ma20"] - 1.0), np.nan)
+    norm["prior_high_50d"] = g_norm["high"].transform(lambda s: s.shift(1).rolling(50, min_periods=50).max())
+    norm["prior_low_50d"] = g_norm["low"].transform(lambda s: s.shift(1).rolling(50, min_periods=50).min())
+    norm["ma50"] = g_norm["close"].transform(lambda s: s.rolling(50, min_periods=50).mean())
 
-    # Delivery prior 20-session mean (if available)
-    if "deliv_qty" in df.columns:
-        df["_deliv_norm"] = np.where(~df["is_special_session"] & df["data_quality_ok"], df["deliv_qty"], np.nan)
-        df["deliv_qty_ma20_prior"] = g["_deliv_norm"].transform(
+    merge_cols = [
+        "available_history_sessions",
+        "vol_ma20_prior", "prior_high_20d", "prior_low_20d", "ma20",
+        "prior_high_50d", "prior_low_50d", "ma50",
+    ]
+    if has_deliv:
+        norm["deliv_qty_ma20_prior"] = g_norm["deliv_qty"].transform(
             lambda s: s.shift(1).rolling(20, min_periods=20).mean()
         )
+        merge_cols.append("deliv_qty_ma20_prior")
+
+    df = df.merge(norm[group_cols + ["trading_date"] + merge_cols], on=group_cols + ["trading_date"], how="left")
+
+    df["rvol20"] = np.where(df["vol_ma20_prior"] > 0, df["volume"] / df["vol_ma20_prior"], np.nan)
+    df["is_breakout_20d"] = (df["close"] > df["prior_high_20d"]).fillna(False)
+    df["is_breakdown_20d"] = (df["close"] < df["prior_low_20d"]).fillna(False)
+    df["ma20_dist_pct"] = np.where(df["ma20"] > 0, 100.0 * (df["close"] / df["ma20"] - 1.0), np.nan)
+
+    df["is_breakout_50d"] = (df["close"] > df["prior_high_50d"]).fillna(False)
+    df["is_breakdown_50d"] = (df["close"] < df["prior_low_50d"]).fillna(False)
+    df["ma50_dist_pct"] = np.where(df["ma50"] > 0, 100.0 * (df["close"] / df["ma50"] - 1.0), np.nan)
+
+    if has_deliv:
         df["deliv_ratio20"] = np.where(
             df["deliv_qty_ma20_prior"] > 0, df["deliv_qty"] / df["deliv_qty_ma20_prior"], np.nan
         )
-        df = df.drop(columns=["_deliv_norm"])
 
-    # Round floats cleanly
-    for col in [
-        "ret_1d_pct", "gap_pct", "open_to_close_pct", "close_location",
-        "high_to_close_giveback_pct", "vol_ma20_prior", "rvol20",
-        "prior_high_20d", "prior_low_20d", "ma20", "ma20_dist_pct",
-    ]:
+    round_cols = [
+        "ret_1d_pct", "ret_3d_pct", "ret_5d_pct", "ret_20d_pct",
+        "gap_pct", "open_to_close_pct", "close_location", "high_to_close_giveback_pct",
+        "vol_ma20_prior", "rvol20", "prior_high_20d", "prior_low_20d", "ma20", "ma20_dist_pct",
+        "prior_high_50d", "prior_low_50d", "ma50", "ma50_dist_pct", "deliv_ratio20",
+    ]
+    for col in round_cols:
         if col in df.columns:
             df[col] = df[col].round(4)
 
-    return df.drop(columns=["_vol_norm", "_high_norm", "_low_norm"])
+    return df
+
+
+def attach_benchmark_excess(eq_df: pd.DataFrame, idx_df: pd.DataFrame) -> pd.DataFrame:
+    """Attach stock-minus-benchmark excess returns (1d/3d/5d/20d) vs Nifty 50 & Nifty 500."""
+    if eq_df.empty or idx_df.empty:
+        return eq_df
+
+    out = eq_df.copy()
+    for idx_name, prefix in [("Nifty 50", "nifty50"), ("Nifty 500", "nifty500")]:
+        sub = idx_df[idx_df["index_name"] == idx_name][
+            ["trading_date", "ret_1d_pct", "ret_3d_pct", "ret_5d_pct", "ret_20d_pct"]
+        ].rename(
+            columns={
+                "ret_1d_pct": f"_{prefix}_1d",
+                "ret_3d_pct": f"_{prefix}_3d",
+                "ret_5d_pct": f"_{prefix}_5d",
+                "ret_20d_pct": f"_{prefix}_20d",
+            }
+        )
+        out = out.merge(sub, on="trading_date", how="left")
+        for h in ["1d", "3d", "5d", "20d"]:
+            out[f"excess_{prefix}_{h}_pct"] = (out[f"ret_{h}_pct"] - out[f"_{prefix}_{h}"]).round(4)
+        out = out.drop(columns=[f"_{prefix}_1d", f"_{prefix}_3d", f"_{prefix}_5d", f"_{prefix}_20d"])
+    return out
 
 
 def compute_nse_all_series_30d(token: str, hist_files: list[dict[str, Any]]) -> pd.DataFrame:
-    by_date: dict[str, dict[str, Any]] = {}
-    for f in hist_files:
-        key = parse_eod_key(f["name"])
-        if key and key[0] == "nse_bhavcopy":
-            by_date[key[1]] = f
-
+    by_date = {
+        key[1]: f
+        for f in hist_files
+        if (key := parse_eod_key(f["name"])) and key[0] == "nse_bhavcopy"
+    }
     sorted_dates = sorted(by_date.keys())
-    selected_dates = sorted_dates[-55:]  # Extra buffer so all 30 output dates have 20 prior normal sessions
+    selected_dates = sorted_dates[-70:]
     frames: list[pd.DataFrame] = []
 
     for dt in selected_dates:
@@ -304,7 +354,7 @@ def compute_nse_all_series_30d(token: str, hist_files: list[dict[str, Any]]) -> 
         series_vals = df[ser_col].astype(str).str.strip() if ser_col else "UNKNOWN"
         reported_turn = pd.to_numeric(df[turn_col], errors="coerce") if turn_col else np.nan
         if turn_col == "TURNOVER_LACS":
-            reported_turn = reported_turn * 100000.0  # Convert Lacs to INR
+            reported_turn = reported_turn * 100000.0
 
         sub = pd.DataFrame(
             {
@@ -337,14 +387,13 @@ def compute_nse_all_series_30d(token: str, hist_files: list[dict[str, Any]]) -> 
 
 
 def compute_bse_30d(token: str, hist_files: list[dict[str, Any]]) -> pd.DataFrame:
-    by_date: dict[str, dict[str, Any]] = {}
-    for f in hist_files:
-        key = parse_eod_key(f["name"])
-        if key and key[0] == "bse_bhavcopy":
-            by_date[key[1]] = f
-
+    by_date = {
+        key[1]: f
+        for f in hist_files
+        if (key := parse_eod_key(f["name"])) and key[0] == "bse_bhavcopy"
+    }
     sorted_dates = sorted(by_date.keys())
-    selected_dates = sorted_dates[-55:]
+    selected_dates = sorted_dates[-70:]
     frames: list[pd.DataFrame] = []
 
     for dt in selected_dates:
@@ -394,14 +443,13 @@ def compute_bse_30d(token: str, hist_files: list[dict[str, Any]]) -> pd.DataFram
 
 
 def compute_nse_indices_30d(token: str, hist_files: list[dict[str, Any]]) -> pd.DataFrame:
-    by_date: dict[str, dict[str, Any]] = {}
-    for f in hist_files:
-        key = parse_eod_key(f["name"])
-        if key and key[0] == "nse_indices":
-            by_date[key[1]] = f
-
+    by_date = {
+        key[1]: f
+        for f in hist_files
+        if (key := parse_eod_key(f["name"])) and key[0] == "nse_indices"
+    }
     sorted_dates = sorted(by_date.keys())
-    selected_dates = sorted_dates[-55:]
+    selected_dates = sorted_dates[-70:]
     frames: list[pd.DataFrame] = []
 
     for dt in selected_dates:
@@ -441,6 +489,7 @@ def compute_nse_indices_30d(token: str, hist_files: list[dict[str, Any]]) -> pd.
     all_df["ret_5d_pct"] = g["close"].pct_change(5).mul(100).round(4)
     all_df["ret_20d_pct"] = g["close"].pct_change(20).mul(100).round(4)
     all_df["ma20"] = g["close"].transform(lambda s: s.rolling(20, min_periods=20).mean()).round(4)
+    all_df["ma50"] = g["close"].transform(lambda s: s.rolling(50, min_periods=50).mean()).round(4)
     all_df["is_special_session"] = all_df["trading_date"].isin(SPECIAL_SESSIONS)
 
     last_30_dates = set(sorted_dates[-30:])
@@ -450,9 +499,8 @@ def compute_nse_indices_30d(token: str, hist_files: list[dict[str, Any]]) -> pd.
 
 
 def build_latest_session_digest(
-    nse_df: pd.DataFrame, idx_df: pd.DataFrame
+    nse_df: pd.DataFrame, bse_df: pd.DataFrame, idx_df: pd.DataFrame
 ) -> dict[str, Any]:
-    """Build compact SOP V3 digest for the latest session (Section 4 & 6)."""
     if nse_df.empty:
         return {}
 
@@ -461,13 +509,18 @@ def build_latest_session_digest(
     eq_day = day[day["is_eq_be"] & (~day["ca_anomaly_flag"])].copy()
 
     cols = [
-        "symbol", "series", "close", "ret_1d_pct", "gap_pct", "open_to_close_pct",
-        "volume", "rvol20", "deliv_pct", "reported_turnover", "is_breakout_20d", "is_breakdown_20d",
+        "symbol", "series", "available_history_sessions", "close",
+        "ret_1d_pct", "ret_3d_pct", "ret_5d_pct", "ret_20d_pct",
+        "excess_nifty50_1d_pct", "excess_nifty500_1d_pct",
+        "gap_pct", "open_to_close_pct", "volume", "rvol20", "deliv_pct",
+        "reported_turnover", "is_breakout_20d", "is_breakout_50d",
+        "is_breakdown_20d", "is_breakdown_50d",
     ]
+    cols = [c for c in cols if c in eq_day.columns]
+
     top20_gainers = eq_day.sort_values("ret_1d_pct", ascending=False).head(20)[cols].to_dict("records")
     top20_losers = eq_day.sort_values("ret_1d_pct", ascending=True).head(20)[cols].to_dict("records")
 
-    # Section 6 Fixed-Budget Baseline: Top 5 RVOL20 positive/negative movers, ties by turnover then symbol
     pos_base = (
         eq_day[(eq_day["ret_1d_pct"] > 0) & eq_day["rvol20"].notna()]
         .sort_values(["rvol20", "reported_turnover", "symbol"], ascending=[False, False, True])
@@ -480,8 +533,18 @@ def build_latest_session_digest(
         .head(5)[cols]
         .to_dict("records")
     )
+    ca_anomalies = day[day["ca_anomaly_flag"]][
+        ["symbol", "series", "prev_close", "close", "ret_1d_pct"]
+    ].to_dict("records")
 
-    ca_anomalies = day[day["ca_anomaly_flag"]][["symbol", "series", "prev_close", "close", "ret_1d_pct"]].to_dict("records")
+    bse_latest_summary: dict[str, Any] = {}
+    if not bse_df.empty:
+        bse_day = bse_df[(bse_df["trading_date"] == latest_dt) & (bse_df["data_quality_ok"]) & (~bse_df["ca_anomaly_flag"])]
+        bse_latest_summary = {
+            "valid_non_ca_rows": int(len(bse_day)),
+            "rvol20_populated_rows": int(bse_day["rvol20"].notna().sum()),
+            "ma50_populated_rows": int(bse_day["ma50"].notna().sum()),
+        }
 
     idx_latest = []
     if not idx_df.empty:
@@ -493,19 +556,24 @@ def build_latest_session_digest(
             .to_dict("records")
         )
 
-    return {
-        "latest_trading_date": latest_dt,
-        "valid_all_series_rows": int(len(day)),
-        "valid_eq_be_non_ca_rows": int(len(eq_day)),
-        "abs_ret_ge_5pct_count": int((eq_day["ret_1d_pct"].abs() >= 5.0).sum()),
-        "rvol20_ge_3_count": int((eq_day["rvol20"] >= 3.0).sum()),
-        "ca_anomalies_quarantined": ca_anomalies,
-        "baseline_top5_rvol20_positive": pos_base,
-        "baseline_top5_rvol20_negative": neg_base,
-        "top20_gainers_eq_be": top20_gainers,
-        "top20_losers_eq_be": top20_losers,
-        "nse_indices_latest": idx_latest[:40],
-    }
+    return sanitize_json(
+        {
+            "latest_trading_date": latest_dt,
+            "valid_all_series_rows": int(len(day)),
+            "valid_eq_be_non_ca_rows": int(len(eq_day)),
+            "rvol20_populated_eq_be_rows": int(eq_day["rvol20"].notna().sum()),
+            "ma50_populated_eq_be_rows": int(eq_day["ma50"].notna().sum()),
+            "abs_ret_ge_5pct_count": int((eq_day["ret_1d_pct"].abs() >= 5.0).sum()),
+            "rvol20_ge_3_count": int((eq_day["rvol20"] >= 3.0).sum()),
+            "bse_latest_summary": bse_latest_summary,
+            "ca_anomalies_quarantined": ca_anomalies,
+            "baseline_top5_rvol20_positive": pos_base,
+            "baseline_top5_rvol20_negative": neg_base,
+            "top20_gainers_eq_be": top20_gainers,
+            "top20_losers_eq_be": top20_losers,
+            "nse_indices_latest": idx_latest[:40],
+        }
+    )
 
 
 def audit_research_ledger(token: str, root_parent_id: str) -> dict[str, Any]:
@@ -562,10 +630,11 @@ def main() -> None:
     test_folder_id = find_or_create_folder(token, market_data_id, "Audit_30D_Test")
     hist_files = list_folder_files(token, historical_id)
 
-    nse_df = compute_nse_all_series_30d(token, hist_files)
-    bse_df = compute_bse_30d(token, hist_files)
     idx_df = compute_nse_indices_30d(token, hist_files)
-    digest = build_latest_session_digest(nse_df, idx_df)
+    nse_df = attach_benchmark_excess(compute_nse_all_series_30d(token, hist_files), idx_df)
+    bse_df = attach_benchmark_excess(compute_bse_30d(token, hist_files), idx_df)
+
+    digest = build_latest_session_digest(nse_df, bse_df, idx_df)
     ledger_audit = audit_research_ledger(token, market_data_id)
 
     for fname, df in [
@@ -583,32 +652,33 @@ def main() -> None:
         token, test_folder_id, "sop_v3_latest_session_digest.json", digest_bytes, "application/json"
     )
 
-    summary = {
-        "generated_at_ist": datetime.now(IST).isoformat(),
-        "sop_version": "TITAN_V3.0_Rev1_ReferenceA",
-        "test_drive_folder": "Market_Data/Audit_30D_Test",
-        "nse_all_series_30d": {
-            "rows": int(len(nse_df)),
-            "unique_dates": int(nse_df["trading_date"].nunique()) if not nse_df.empty else 0,
-            "unique_symbols": int(nse_df["symbol"].nunique()) if not nse_df.empty else 0,
-            "data_quality_failed_rows": int((~nse_df["data_quality_ok"]).sum()) if not nse_df.empty else 0,
-            "ca_anomaly_rows": int(nse_df["ca_anomaly_flag"].sum()) if not nse_df.empty else 0,
-            "series_counts": nse_df["series"].value_counts().head(15).to_dict() if not nse_df.empty else {},
-        },
-        "bse_30d": {
-            "rows": int(len(bse_df)),
-            "unique_dates": int(bse_df["trading_date"].nunique()) if not bse_df.empty else 0,
-            "unique_symbols": int(bse_df["symbol"].nunique()) if not bse_df.empty else 0,
-            "data_quality_failed_rows": int((~bse_df["data_quality_ok"]).sum()) if not bse_df.empty else 0,
-            "ca_anomaly_rows": int(bse_df["ca_anomaly_flag"].sum()) if not bse_df.empty else 0,
-        },
-        "nse_indices_30d": {
-            "rows": int(len(idx_df)),
-            "unique_dates": int(idx_df["trading_date"].nunique()) if not idx_df.empty else 0,
-            "unique_indices": int(idx_df["index_name"].nunique()) if not idx_df.empty else 0,
-        },
-        "research_ledger_audit": ledger_audit,
-    }
+    summary = sanitize_json(
+        {
+            "generated_at_ist": datetime.now(IST).isoformat(),
+            "sop_version": "TITAN_V3.0_Rev1_ReferenceA_60d",
+            "test_drive_folder": "Market_Data/Audit_30D_Test",
+            "nse_all_series_30d": {
+                "rows": int(len(nse_df)),
+                "unique_dates": int(nse_df["trading_date"].nunique()) if not nse_df.empty else 0,
+                "unique_symbols": int(nse_df["symbol"].nunique()) if not nse_df.empty else 0,
+                "data_quality_failed_rows": int((~nse_df["data_quality_ok"]).sum()) if not nse_df.empty else 0,
+                "ca_anomaly_rows": int(nse_df["ca_anomaly_flag"].sum()) if not nse_df.empty else 0,
+            },
+            "bse_30d": {
+                "rows": int(len(bse_df)),
+                "unique_dates": int(bse_df["trading_date"].nunique()) if not bse_df.empty else 0,
+                "unique_symbols": int(bse_df["symbol"].nunique()) if not bse_df.empty else 0,
+                "data_quality_failed_rows": int((~bse_df["data_quality_ok"]).sum()) if not bse_df.empty else 0,
+                "ca_anomaly_rows": int(bse_df["ca_anomaly_flag"].sum()) if not bse_df.empty else 0,
+            },
+            "nse_indices_30d": {
+                "rows": int(len(idx_df)),
+                "unique_dates": int(idx_df["trading_date"].nunique()) if not idx_df.empty else 0,
+                "unique_indices": int(idx_df["index_name"].nunique()) if not idx_df.empty else 0,
+            },
+            "research_ledger_audit": ledger_audit,
+        }
+    )
     summary_bytes = json.dumps(summary, indent=2).encode("utf-8")
     (OUT_DIR / "sop_audit_30d_summary.json").write_bytes(summary_bytes)
     upload_or_update_file(
