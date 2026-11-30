@@ -214,13 +214,21 @@ def classify_issuance_cohort(
     if bool(raw.get("is_reconstructed")) or "reconstruct" in str(raw.get("status", "")).lower():
         return ("reconstructed", "flagged as reconstructed retrospective record")
 
+    run_meta = raw.get("run_metadata")
+    meta_issued = run_meta.get("issued_at") if isinstance(run_meta, dict) else None
     issued_ts = (
         raw.get("issued_at")
         or raw.get("issue_time")
         or raw.get("published_at")
-        or (raw.get("run_metadata", {}) or {}).get("issued_at")
+        or meta_issued
     )
-    pdf_linked = bool(raw.get("pdf_link") or (raw.get("pdf_status", {}) or {}).get("status") == "Linked")
+
+    pdf_st = raw.get("pdf_status")
+    if isinstance(pdf_st, dict):
+        pdf_st_linked = str(pdf_st.get("status", "")).strip().lower() == "linked"
+    else:
+        pdf_st_linked = str(pdf_st or "").strip().lower() == "linked"
+    pdf_linked = bool(raw.get("pdf_link") or pdf_st_linked)
 
     if not target_session:
         return ("frozen_unissued", "no target_session declared; cannot verify pre-open issuance")
@@ -639,8 +647,14 @@ def main() -> None:
         raise RuntimeError("Market_Data/Audit_30D_Test not found. Run sop_audit_30d.py first.")
 
     test_files = {f["name"]: f for f in list_folder_files(token, test_folder_id)}
-    nse_df = pd.read_csv(io.BytesIO(download_bytes(token, test_files["ref_a_nse_30d_metrics.csv"]["id"])))
-    bse_df = pd.read_csv(io.BytesIO(download_bytes(token, test_files["ref_a_bse_30d_metrics.csv"]["id"])))
+    nse_df = pd.read_csv(
+        io.BytesIO(download_bytes(token, test_files["ref_a_nse_30d_metrics.csv"]["id"])),
+        low_memory=False,
+    )
+    bse_df = pd.read_csv(
+        io.BytesIO(download_bytes(token, test_files["ref_a_bse_30d_metrics.csv"]["id"])),
+        low_memory=False,
+    )
 
     ledger_id = find_research_ledger_folder(token)
     if not ledger_id:
