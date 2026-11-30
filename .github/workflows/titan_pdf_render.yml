@@ -1,0 +1,26 @@
+name: SOP V3 Deterministic PDF Renderer (Test)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  render-pdfs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: pip install requests reportlab
+      - name: Render SOP V3 PDFs and verify Drive links
+        env:
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          GDRIVE_INCOMING_FOLDER_ID: ${{ secrets.GDRIVE_INCOMING_FOLDER_ID }}
+        run: python -u titan/titan_pdf_render.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sop-v3-pdf-test
+          path: pdf_output/
