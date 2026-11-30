@@ -1,0 +1,26 @@
+name: SOP V3 Outcome & Recall Reconciliation (Test)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: pip install requests pandas numpy
+      - name: Reconcile frozen Research_Ledger cohorts against Reference A EOD tables
+        env:
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          GDRIVE_INCOMING_FOLDER_ID: ${{ secrets.GDRIVE_INCOMING_FOLDER_ID }}
+        run: python -u titan/sop_reconcile_outcomes.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sop-v3-reconcile-test
+          path: reconcile_output/
