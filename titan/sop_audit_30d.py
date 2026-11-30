@@ -1,10 +1,11 @@
 """TITAN MOMENTUM SOP V3.0 (Rev 1) — Final Hardened Reference A Math & Record-Contract Engine.
+- Strict ISO YYYY-MM-DD parsing before dayfirst=True (prevents BSE month/day swap) + future-date guardrail.
 - Uses internal DATE1/TradDt as authoritative trading date with md5Checksum/size duplicate-vs-republish check.
 - Computes all Reference A metrics (ret_1d/2d/3d/5d/20d, RVOL20, deliv_ratio20, MA20/50, 20/50/252d
   breakouts & breakdowns) with explicit *_na_reason strings for every null numeric field.
 - Resolves ISIN (sec_list -> EQUITY_L -> BSE Bhavcopy cross-match) with isin_na_reason fallback.
 - Auto-loads Incoming reference feeds (ca_feed_*.csv, etf_list_*.csv, symbol_sector_map.csv)
-  with full backward CA adjustment (price * factor, volume / factor) and disclosed fallbacks.
+  with full backward CA adjustment (price * factor, volume / factor) and sector_map_coverage stats.
 - Emits run_metadata, declared_universe, 9-route route_coverage (complete=False), band_change_effective_for_session,
   deep Research_Ledger carry_forward (nested warnings_audit, pending_by_session_date, stale_pending_count),
   broad + sectoral indices without truncation, and Drive readback verification.
@@ -316,13 +317,32 @@ def pick_latest_incoming(
 
 
 def extract_internal_trade_date(df: pd.DataFrame, date_candidates: list[str]) -> str | None:
+    """Parse strict ISO YYYY-MM-DD first (prevents dayfirst=True from swapping BSE month/day),
+    then fall back to DD-Mon-YYYY / DD-MM-YYYY for NSE."""
     dcol = pick_col(df, date_candidates)
     if not dcol:
         return None
     vals = df[dcol].dropna().astype(str).str.strip()
     if vals.empty:
         return None
-    parsed = pd.to_datetime(vals.mode().iloc[0], format="mixed", dayfirst=True, errors="coerce")
+    raw_val = vals.mode().iloc[0]
+
+    # 1. Strict ISO YYYY-MM-DD (BSE TradDt / BizDt)
+    m_iso = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:\b|T|\s)", raw_val)
+    if m_iso:
+        try:
+            return datetime.strptime(m_iso.group(0)[:10], "%Y-%m-%d").strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+
+    # 2. Explicit non-ISO formats (NSE DD-Mon-YYYY, DD-MM-YYYY)
+    for fmt in ("%d-%b-%Y", "%d-%B-%Y", "%d-%m-%Y", "%d/%m/%Y", "%Y%m%d"):
+        try:
+            return datetime.strptime(raw_val, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+
+    parsed = pd.to_datetime(raw_val, format="mixed", dayfirst=True, errors="coerce")
     return parsed.strftime("%Y-%m-%d") if pd.notna(parsed) else None
 
 
@@ -750,6 +770,7 @@ def compute_nse_all_series_30d(
     hist_files: list[dict[str, Any]],
     ref_data: dict[str, Any],
     integrity_log: dict[str, list[dict[str, Any]]],
+    today_iso: str,
 ) -> tuple[pd.DataFrame, int]:
     by_fname = {
         key[1]: f
@@ -766,6 +787,12 @@ def compute_nse_all_series_30d(
 
         internal_dt = extract_internal_trade_date(df, ["DATE1", "TRADDT", "TIMESTAMP"])
         effective_dt = internal_dt or fname_dt
+
+        if effective_dt > today_iso:
+            integrity_log["future_dates_rejected"].append(
+                {"exchange": "NSE", "file": fobj["name"], "parsed_date": effective_dt, "today_ist": today_iso}
+            )
+            continue
 
         if effective_dt in by_trade_date:
             existing_fobj, _ = by_trade_date[effective_dt]
@@ -877,6 +904,7 @@ def compute_bse_30d(
     hist_files: list[dict[str, Any]],
     ref_data: dict[str, Any],
     integrity_log: dict[str, list[dict[str, Any]]],
+    today_iso: str,
 ) -> pd.DataFrame:
     by_fname = {
         key[1]: f
@@ -893,6 +921,12 @@ def compute_bse_30d(
 
         internal_dt = extract_internal_trade_date(df, ["TRADDT", "BIZDT", "DATE1"])
         effective_dt = internal_dt or fname_dt
+
+        if effective_dt > today_iso:
+            integrity_log["future_dates_rejected"].append(
+                {"exchange": "BSE", "file": fobj["name"], "parsed_date": effective_dt, "today_ist": today_iso}
+            )
+            continue
 
         if effective_dt in by_trade_date:
             existing_fobj, _ = by_trade_date[effective_dt]
@@ -1055,8 +1089,6 @@ def enrich_access_record(rec: dict[str, Any], ref_data: dict[str, Any]) -> dict[
 
 
 def load_research_ledger_continuity(token: str) -> dict[str, Any]:
-    """SOP §1 p.2, §3 p.4, §6 p.7: Load latest TITAN_V3.0_*.json, extract nested open_warnings,
-    pending_by_session_date, and stale_pending_count."""
     q = "name contains 'Research_Ledger' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
     r = requests.get(
         "https://www.googleapis.com/drive/v3/files",
@@ -1263,7 +1295,7 @@ def build_route_coverage(
                 ),
                 "window": f"last 30 sessions through {latest_dt}",
                 "scope": (
-                    "sector excess Done for mapped symbols; global cues & peer selection Pending (agent)"
+                    "sector excess Done for mapped NSE sectoral index constituents; unmapped smallcaps, global cues & peers Pending (agent)"
                     if has_sector_map
                     else "broad Nifty 50/500 excess Done; sector map, peers & global cues Pending"
                 ),
@@ -1342,6 +1374,16 @@ def build_latest_session_digest(
     day = nse_df[(nse_df["trading_date"] == latest_dt) & (nse_df["data_quality_ok"])].copy()
     eq_ord = day[day["is_eq_be"] & (~day["ca_anomaly_flag"]) & (~day["is_etf_or_non_ordinary"])].copy()
 
+    matched_sector_cnt = int(eq_ord["sector_index_name"].notna().sum()) if "sector_index_name" in eq_ord.columns else 0
+    sector_map_coverage = {
+        "file": ref_data["sources"]["symbol_sector_map"],
+        "symbols_loaded": int(len(ref_data["sector_map_df"])),
+        "nse_ordinary_symbols_in_scope": int(len(eq_ord)),
+        "symbols_matched": matched_sector_cnt,
+        "coverage_pct": round(100.0 * matched_sector_cnt / max(len(eq_ord), 1), 2),
+        "unmatched_reason": "symbol outside NSE sectoral indices (mostly mid/small/micro-caps)",
+    }
+
     cols = [
         "symbol", "series", "available_history_sessions", "close",
         "ret_1d_pct", "ret_2d_pct", "ret_2d_na_reason",
@@ -1399,6 +1441,7 @@ def build_latest_session_digest(
             & (~bse_df["ca_anomaly_flag"])
         ]
         bse_latest_summary = {
+            "latest_bse_date": str(bse_df["trading_date"].max()),
             "valid_non_ca_rows": int(len(bse_day)),
             "rvol20_populated_rows": int(bse_day["rvol20"].notna().sum()),
             "ma50_populated_rows": int(bse_day["ma50"].notna().sum()),
@@ -1448,6 +1491,7 @@ def build_latest_session_digest(
                 "special_sessions_excluded": sorted(SPECIAL_SESSIONS),
                 "ca_guardrail": "abs(ret_1d) >= 35% quarantined_unadjusted when no CA feed match exists",
             },
+            "sector_map_coverage": sector_map_coverage,
             "route_coverage": build_route_coverage(nse_df, bse_df, idx_df, ref_data),
             "ca_feed_status": {
                 "loaded": bool(ref_data["sources"]["ca_feed"]),
@@ -1457,9 +1501,10 @@ def build_latest_session_digest(
                 "quarantined_unadjusted_latest_day": len(ca_anomalies),
             },
             "data_integrity": {
-                "authoritative_date_rule": "internal DATE1/TradDt used; md5Checksum/size verified to separate true duplicates from exchange revisions",
+                "authoritative_date_rule": "strict ISO YYYY-MM-DD first, then DD-Mon-YYYY; future dates rejected; md5Checksum/size verified",
                 "duplicate_files_skipped": integrity_log["duplicate_files_skipped"],
                 "date_republished": integrity_log["date_republished"],
+                "future_dates_rejected": integrity_log["future_dates_rejected"],
                 "band_change_effective_for_session": ref_data["band_change_effective_date"],
             },
             "carry_forward": carry_forward,
@@ -1492,15 +1537,17 @@ def main() -> None:
     test_folder_id = find_or_create_folder(token, market_data_id, "Audit_30D_Test")
     hist_files = list_folder_files(token, historical_id)
     incoming_files = list_folder_files(token, incoming_id)
+    today_iso = datetime.now(IST).date().isoformat()
 
     integrity_log: dict[str, list[dict[str, Any]]] = {
         "duplicate_files_skipped": [],
         "date_republished": [],
+        "future_dates_rejected": [],
     }
     ref_data = load_incoming_reference_data(token, incoming_files)
     idx_df = compute_nse_indices_30d(token, hist_files)
 
-    bse_df_raw = compute_bse_30d(token, hist_files, ref_data, integrity_log)
+    bse_df_raw = compute_bse_30d(token, hist_files, ref_data, integrity_log, today_iso)
     if not bse_df_raw.empty and "isin" in bse_df_raw.columns:
         valid_bse_isin = (
             bse_df_raw[bse_df_raw["isin"].astype(str).str.startswith("IN")]
@@ -1510,7 +1557,7 @@ def main() -> None:
             zip(valid_bse_isin["symbol"].str.upper(), valid_bse_isin["isin"])
         )
 
-    nse_raw, ca_applied = compute_nse_all_series_30d(token, hist_files, ref_data, integrity_log)
+    nse_raw, ca_applied = compute_nse_all_series_30d(token, hist_files, ref_data, integrity_log, today_iso)
     nse_df = attach_benchmark_and_sector_excess(nse_raw, idx_df, ref_data["sector_map_df"])
     bse_df = attach_benchmark_and_sector_excess(bse_df_raw, idx_df, ref_data["sector_map_df"])
 
@@ -1544,6 +1591,8 @@ def main() -> None:
             "readback_verification": readback,
             "duplicate_files_skipped": integrity_log["duplicate_files_skipped"],
             "date_republished": integrity_log["date_republished"],
+            "future_dates_rejected": integrity_log["future_dates_rejected"],
+            "sector_map_coverage": digest.get("sector_map_coverage", {}),
             "route_coverage_summary": digest.get("route_coverage", {}).get("summary", {}),
             "ca_feed_status": digest.get("ca_feed_status", {}),
             "carry_forward_warnings_audit": carry_forward.get("warnings_audit", {}),
@@ -1552,6 +1601,7 @@ def main() -> None:
             "nse_all_series_30d": {
                 "rows": int(len(nse_df)),
                 "unique_dates": int(nse_df["trading_date"].nunique()) if not nse_df.empty else 0,
+                "max_date": str(nse_df["trading_date"].max()) if not nse_df.empty else None,
                 "unique_symbols": int(nse_df["symbol"].nunique()) if not nse_df.empty else 0,
                 "data_quality_failed_rows": int((~nse_df["data_quality_ok"]).sum()) if not nse_df.empty else 0,
                 "ca_anomaly_rows": int(nse_df["ca_anomaly_flag"].sum()) if not nse_df.empty else 0,
@@ -1559,6 +1609,7 @@ def main() -> None:
             "bse_30d": {
                 "rows": int(len(bse_df)),
                 "unique_dates": int(bse_df["trading_date"].nunique()) if not bse_df.empty else 0,
+                "max_date": str(bse_df["trading_date"].max()) if not bse_df.empty else None,
                 "unique_symbols": int(bse_df["symbol"].nunique()) if not bse_df.empty else 0,
                 "data_quality_failed_rows": int((~bse_df["data_quality_ok"]).sum()) if not bse_df.empty else 0,
                 "ca_anomaly_rows": int(bse_df["ca_anomaly_flag"].sum()) if not bse_df.empty else 0,
