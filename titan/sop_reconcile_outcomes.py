@@ -1,15 +1,15 @@
-"""TITAN MOMENTUM SOP V3.0 (Rev 1) — Section 4 & 6 Outcome & Recall Reconciliation (Step B).
+"""TITAN MOMENTUM SOP V3.0 (Rev 1) — Section 4 & 6 Outcome & Recall Reconciliation (Step B, Final).
+- Hard guardrail: rejects any EOD row with trading_date > today_ist.
+- Discloses Step A archive freshness (step_a_archive_latest_date_nse/bse, pending_due_to_stale_archive).
 - Classifies frozen Research_Ledger JSONs into issuance cohorts:
     pre_open_issued | frozen_unissued | late_issued | reconstructed
   Only pre_open_issued qualifies for prospective Top-20 recall (SOP §4 p.5, §6 p.7).
-- Loads headlines, flagged_cards, developing, rejected, and cancellations separately.
-- Joins against ref_a_nse_30d_metrics.csv & ref_a_bse_30d_metrics.csv in Market_Data/Audit_30D_Test.
-- Marks every price field Final / Provisional / Missing; computes signed daily repricing, gap,
-  open-to-close, late-call Q return, favourable/adverse excursions from Q, >=3% material diagnostic,
-  magnitude-only review for Uncertain directions, h=1/2/3/5 follow-through with *_na_reason,
-  pooled deduplicated event stats, discovery capture, and empty 6-field failure templates for agent.
-- Verifies uploaded summary via Drive readback.
-- Writes ONLY to Market_Data/Audit_30D_Test and local reconcile_output/."""
+- Validates strict YYYY-MM-DD target_session (flags free-text under data_integrity_issues).
+- Reports performance strictly separated by issuance_cohort (pooled deduplicated primary + run-level).
+- Deduplicates failure_investigation_templates on (symbol, target_session, direction) with appears_in_runs.
+- Normalizes placement (Headline/Flagged) and cohort_mode (EVENING/MORNING/OTHER).
+- Adds recall_attribution per Top-20 recall hit (genuinely_new_for_session vs carry_forward_continuation).
+- Persists Drive readback verification into sop_v3_recall_summary.json."""
 from __future__ import annotations
 
 import io
@@ -192,6 +192,29 @@ def parse_direction(val: Any) -> tuple[str, int | None]:
     return ("Uncertain", None)
 
 
+def normalize_placement(val: Any, default_label: str) -> str:
+    s = str(val or default_label).strip().lower()
+    return "Headline" if "head" in s else "Flagged"
+
+
+def normalize_cohort_mode(val: Any, filename: str) -> str:
+    s = f"{val or ''} {filename}".upper()
+    if "MORNING" in s:
+        return "MORNING"
+    if "EVENING" in s:
+        return "EVENING"
+    return "OTHER"
+
+
+def parse_target_date(val: Any) -> tuple[str, bool]:
+    """Returns (extracted_YYYY_MM_DD, is_strict_iso)."""
+    s = str(val or "").strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return (s, True)
+    m = re.search(r"(\d{4}-\d{2}-\d{2})", s)
+    return (m.group(1) if m else "", False)
+
+
 def parse_ist_datetime(ts: Any) -> datetime | None:
     if not ts:
         return None
@@ -210,7 +233,6 @@ def parse_ist_datetime(ts: Any) -> datetime | None:
 def classify_issuance_cohort(
     raw: dict[str, Any], target_session: str, file_modified_time: str | None
 ) -> tuple[str, str]:
-    """SOP §4 p.5 & §6 p.7: Separate pre_open_issued, frozen_unissued, late_issued, reconstructed."""
     if bool(raw.get("is_reconstructed")) or "reconstruct" in str(raw.get("status", "")).lower():
         return ("reconstructed", "flagged as reconstructed retrospective record")
 
@@ -231,14 +253,11 @@ def classify_issuance_cohort(
     pdf_linked = bool(raw.get("pdf_link") or pdf_st_linked)
 
     if not target_session:
-        return ("frozen_unissued", "no target_session declared; cannot verify pre-open issuance")
+        return ("frozen_unissued", "no parseable YYYY-MM-DD target_session declared")
 
-    try:
-        tgt_open_ist = datetime.strptime(target_session, "%Y-%m-%d").replace(
-            hour=9, minute=15, second=0, tzinfo=IST
-        )
-    except ValueError:
-        return ("frozen_unissued", f"unparseable target_session: {target_session}")
+    tgt_open_ist = datetime.strptime(target_session, "%Y-%m-%d").replace(
+        hour=9, minute=15, second=0, tzinfo=IST
+    )
 
     issued_dt = parse_ist_datetime(issued_ts)
     if issued_dt is not None:
@@ -249,7 +268,6 @@ def classify_issuance_cohort(
             return ("pre_open_issued", ev)
         return ("late_issued", f"issued_at {issued_dt.isoformat()} >= 09:15 IST open on {target_session}")
 
-    # Fallback: Drive modifiedTime alone proves freeze time, NOT public issuance
     mod_dt = parse_ist_datetime(file_modified_time)
     if mod_dt is not None and mod_dt < tgt_open_ist:
         return (
@@ -261,7 +279,7 @@ def classify_issuance_cohort(
 
 def extract_ledger_records(
     token: str, ledger_files: list[dict[str, Any]]
-) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, list[dict[str, Any]]]]:
+) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
     calls: list[dict[str, Any]] = []
     cohort_registry: dict[str, list[dict[str, Any]]] = {
         "pre_open_issued": [],
@@ -275,6 +293,7 @@ def extract_ledger_records(
         "cancellations": [],
         "all_pre_cutoff_discovered_symbols": [],
     }
+    data_integrity_issues: list[dict[str, Any]] = []
 
     for f in ledger_files:
         name = f["name"]
@@ -290,45 +309,58 @@ def extract_ledger_records(
             continue
 
         run_id = raw.get("run_id") or name.replace(".json", "")
-        mode = str(raw.get("mode") or "").upper()
-        default_target = str(raw.get("target_session") or "").strip()
-        issued_at = raw.get("issued_at") or raw.get("issue_time") or ""
+        raw_mode = str(raw.get("mode") or "").strip()
+        cohort_mode = normalize_cohort_mode(raw_mode, name)
+        raw_tgt = str(raw.get("target_session") or "").strip()
+        default_target, is_strict_tgt = parse_target_date(raw_tgt)
+        if not is_strict_tgt:
+            data_integrity_issues.append(
+                {
+                    "file": name,
+                    "field": "target_session",
+                    "raw_value": raw_tgt,
+                    "parsed_fallback": default_target or None,
+                    "issue": "non-ISO free-text target_session in source JSON",
+                }
+            )
 
+        issued_at = raw.get("issued_at") or raw.get("issue_time") or ""
         issuance_cohort, evidence = classify_issuance_cohort(raw, default_target, f.get("modifiedTime"))
         cohort_registry[issuance_cohort].append(
             {
                 "file": name,
                 "run_id": run_id,
-                "mode": mode,
+                "cohort_mode": cohort_mode,
+                "raw_mode": raw_mode,
                 "target_session": default_target,
                 "qualifies_for_recall": issuance_cohort == "pre_open_issued",
                 "evidence": evidence,
             }
         )
 
-        # Auxiliary registers: developing, rejected, cancellations
         for reg_key in ["developing", "rejected", "cancellations"]:
             reg_items = raw.get(reg_key)
             if isinstance(reg_items, list):
                 for item in reg_items:
                     if isinstance(item, dict):
                         sym = str(item.get("symbol") or item.get("ticker") or item.get("issuer") or "").strip().upper()
+                        tgt_i, _ = parse_target_date(item.get("target_session"))
+                        tgt_i = tgt_i or default_target
                         aux_registers[reg_key].append(
                             {
                                 "source_file": name,
                                 "run_id": run_id,
-                                "target_session": str(item.get("target_session") or default_target),
+                                "target_session": tgt_i,
                                 "symbol": sym,
                                 "reason": item.get("reason") or item.get("premise") or "",
                             }
                         )
                         if sym:
                             aux_registers["all_pre_cutoff_discovered_symbols"].append(
-                                {"target_session": str(item.get("target_session") or default_target), "symbol": sym}
+                                {"target_session": tgt_i, "symbol": sym}
                             )
 
-        # Headline & Flagged calls
-        for list_keys, placement in [
+        for list_keys, default_placement in [
             (["headlines", "headline"], "Headline"),
             (["flagged_cards", "flagged"], "Flagged"),
         ]:
@@ -353,7 +385,8 @@ def extract_ledger_records(
                 except (TypeError, ValueError):
                     q_frozen_val = None
 
-                tgt = str(item.get("target_session") or default_target).strip()
+                tgt, _ = parse_target_date(item.get("target_session"))
+                tgt = tgt or default_target
                 aux_registers["all_pre_cutoff_discovered_symbols"].append(
                     {"target_session": tgt, "symbol": sym}
                 )
@@ -361,12 +394,13 @@ def extract_ledger_records(
                     {
                         "source_file": name,
                         "run_id": run_id,
-                        "cohort_mode": mode,
+                        "cohort_mode": cohort_mode,
+                        "raw_mode": raw_mode,
                         "issuance_cohort": issuance_cohort,
                         "qualifies_for_recall": issuance_cohort == "pre_open_issued",
                         "issued_at": issued_at,
                         "decision_id": item.get("decision_id") or f"{run_id}_{sym}",
-                        "placement": item.get("placement") or placement,
+                        "placement": normalize_placement(item.get("placement"), default_placement),
                         "rank": item.get("rank"),
                         "route": item.get("route") or "",
                         "symbol": sym,
@@ -379,14 +413,14 @@ def extract_ledger_records(
                     }
                 )
 
-    return calls, cohort_registry, aux_registers
+    return calls, cohort_registry, aux_registers, data_integrity_issues
 
 
 def reconcile_calls(
     calls: list[dict[str, Any]], nse_df: pd.DataFrame, bse_df: pd.DataFrame
-) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
+) -> pd.DataFrame:
     if not calls:
-        return pd.DataFrame(), []
+        return pd.DataFrame()
 
     combined = pd.concat([nse_df, bse_df], ignore_index=True)
     combined["exchange"] = combined["exchange"].astype(str).str.upper()
@@ -400,8 +434,6 @@ def reconcile_calls(
     }
 
     rows: list[dict[str, Any]] = []
-    failure_templates: list[dict[str, Any]] = []
-
     for c in calls:
         ex, sym, ser, tgt, d = c["exchange"], c["symbol"], c["series"], c["target_session"], c["d"]
         grp = grouped.get((ex, sym))
@@ -509,25 +541,6 @@ def reconcile_calls(
                     ),
                 }
             )
-            if dir_ok is False:
-                failure_templates.append(
-                    {
-                        "decision_id": c["decision_id"],
-                        "symbol": sym,
-                        "target_session": tgt,
-                        "direction": c["direction"],
-                        "signed_daily_pct": rec["signed_daily_pct"],
-                        "failure_stage_status": "Pending_Agent_Classification",
-                        "agent_investigation_template": {
-                            "original_thesis": None,
-                            "pre_cutoff_evidence_and_public_time": None,
-                            "explanation_and_counterargument": None,
-                            "unanswered_question": None,
-                            "sources_checked": None,
-                            "next_checkpoint": None,
-                        },
-                    }
-                )
         else:
             rec["direction_correct"] = None
             rec["magnitude_only_abs_pct"] = round(abs(raw_daily), 4) if pd.notna(raw_daily) else None
@@ -554,7 +567,73 @@ def reconcile_calls(
 
         rows.append(rec)
 
-    return pd.DataFrame(rows), failure_templates
+    return pd.DataFrame(rows)
+
+
+def build_dedup_failure_templates(outcomes_df: pd.DataFrame) -> list[dict[str, Any]]:
+    """SOP §4 p.5: Deduplicate unchanged issuer-event-target repeats in failure investigation queue."""
+    if outcomes_df.empty or "failure_stage_status" not in outcomes_df.columns:
+        return []
+    fails = outcomes_df[outcomes_df["failure_stage_status"] == "Pending_Agent_Classification"]
+    if fails.empty:
+        return []
+
+    templates: list[dict[str, Any]] = []
+    for (sym, tgt, direction), grp in fails.groupby(["symbol", "target_session", "direction"]):
+        first = grp.iloc[0]
+        templates.append(
+            {
+                "symbol": sym,
+                "target_session": tgt,
+                "direction": direction,
+                "issuance_cohorts": sorted(grp["issuance_cohort"].unique().tolist()),
+                "appears_in_runs": sorted(grp["run_id"].unique().tolist()),
+                "signed_daily_pct": first["signed_daily_pct"],
+                "failure_stage_status": "Pending_Agent_Classification",
+                "agent_investigation_template": {
+                    "original_thesis": None,
+                    "pre_cutoff_evidence_and_public_time": None,
+                    "explanation_and_counterargument": None,
+                    "unanswered_question": None,
+                    "sources_checked": None,
+                    "next_checkpoint": None,
+                },
+            }
+        )
+    return templates
+
+
+def summarize_cohort_performance(outcomes_df: pd.DataFrame) -> dict[str, Any]:
+    """SOP §4 p.5 & §6 p.7: Strictly separate pre_open_issued, frozen_unissued, and late_issued."""
+    perf: dict[str, Any] = {}
+    if outcomes_df.empty:
+        return perf
+
+    for coh in ["pre_open_issued", "frozen_unissued", "late_issued"]:
+        sub = outcomes_df[outcomes_df["issuance_cohort"] == coh]
+        obs = sub[sub["outcome_status"] == "Observed_Final"]
+        dedup_obs = obs.drop_duplicates(subset=["symbol", "target_session", "direction"])
+
+        def calc_stats(frame: pd.DataFrame) -> dict[str, Any]:
+            valid_dir = frame["direction_correct"].dropna() if "direction_correct" in frame.columns else pd.Series(dtype=float)
+            valid_mat = frame["signed_return_ge_3pct_material"].dropna() if "signed_return_ge_3pct_material" in frame.columns else pd.Series(dtype=float)
+            return {
+                "observed_total": int(len(frame)),
+                "directional_count": int(len(valid_dir)),
+                "direction_correct_count": int(valid_dir.sum()) if len(valid_dir) else 0,
+                "direction_accuracy_pct": round(100.0 * float(valid_dir.mean()), 2) if len(valid_dir) else None,
+                "material_ge_3pct_count": int(valid_mat.sum()) if len(valid_mat) else 0,
+                "material_ge_3pct_rate_pct": round(100.0 * float(valid_mat.mean()), 2) if len(valid_mat) else None,
+            }
+
+        perf[coh] = {
+            "qualifies_for_prospective_recall": coh == "pre_open_issued",
+            "total_calls": int(len(sub)),
+            "pending_calls": int((sub["outcome_status"] != "Observed_Final").sum()),
+            "pooled_deduplicated_primary": calc_stats(dedup_obs),
+            "run_level_per_appearance": calc_stats(obs),
+        }
+    return perf
 
 
 def compute_top20_recall_and_capture(
@@ -565,11 +644,32 @@ def compute_top20_recall_and_capture(
     if outcomes_df.empty or nse_df.empty:
         return []
 
+    first_seen_by_sym: dict[str, str] = {}
+    for _, r in outcomes_df.sort_values("target_session").iterrows():
+        s, t = str(r["symbol"]), str(r["target_session"])
+        if s and t and s not in first_seen_by_sym:
+            first_seen_by_sym[s] = t
+
+    def annotate_hits(hit_syms: list[str], dt: str) -> list[dict[str, Any]]:
+        out = []
+        for s in sorted(hit_syms):
+            fs = first_seen_by_sym.get(s, dt)
+            out.append(
+                {
+                    "symbol": s,
+                    "first_flagged_session": fs,
+                    "attribution": "genuinely_new_for_session" if fs == dt else "carry_forward_continuation",
+                }
+            )
+        return out
+
     recall_rows: list[dict[str, Any]] = []
     target_dates = sorted(outcomes_df["target_session"].dropna().unique())
     etf_col = nse_df["is_etf_or_non_ordinary"] if "is_etf_or_non_ordinary" in nse_df.columns else False
 
     for dt in target_dates:
+        if not dt:
+            continue
         day = nse_df[
             (nse_df["trading_date"] == dt)
             & (nse_df["data_quality_ok"])
@@ -583,7 +683,6 @@ def compute_top20_recall_and_capture(
         top20_gain = set(day.sort_values("ret_1d_pct", ascending=False).head(20)["symbol"].str.upper())
         top20_lose = set(day.sort_values("ret_1d_pct", ascending=True).head(20)["symbol"].str.upper())
 
-        # Recall numerator: ONLY pre_open_issued (SOP §4 p.5, §6 p.7)
         issued_calls = outcomes_df[
             (outcomes_df["target_session"] == dt) & (outcomes_df["issuance_cohort"] == "pre_open_issued")
         ]
@@ -592,7 +691,6 @@ def compute_top20_recall_and_capture(
         hl_neg = set(issued_calls[(issued_calls["placement"] == "Headline") & (issued_calls["direction"] == "Negative")]["symbol"])
         exp_neg = set(issued_calls[issued_calls["direction"] == "Negative"]["symbol"])
 
-        # Discovery capture: ANY pre-cutoff record for target_session
         disc_syms = {r["symbol"] for r in discovered_records if r["target_session"] == dt}
 
         recall_rows.append(
@@ -602,12 +700,12 @@ def compute_top20_recall_and_capture(
                 "pre_open_issued_calls_count": int(len(issued_calls)),
                 "top20_gainers_denom": len(top20_gain),
                 "top20_losers_denom": len(top20_lose),
-                "headline_gainer_hits": sorted(hl_pos & top20_gain),
-                "expanded_gainer_hits": sorted(exp_pos & top20_gain),
+                "headline_gainer_hits": annotate_hits(list(hl_pos & top20_gain), dt),
+                "expanded_gainer_hits": annotate_hits(list(exp_pos & top20_gain), dt),
                 "headline_gainer_recall_pct": round(100.0 * len(hl_pos & top20_gain) / max(len(top20_gain), 1), 2),
                 "expanded_gainer_recall_pct": round(100.0 * len(exp_pos & top20_gain) / max(len(top20_gain), 1), 2),
-                "headline_loser_hits": sorted(hl_neg & top20_lose),
-                "expanded_loser_hits": sorted(exp_neg & top20_lose),
+                "headline_loser_hits": annotate_hits(list(hl_neg & top20_lose), dt),
+                "expanded_loser_hits": annotate_hits(list(exp_neg & top20_lose), dt),
                 "headline_loser_recall_pct": round(100.0 * len(hl_neg & top20_lose) / max(len(top20_lose), 1), 2),
                 "expanded_loser_recall_pct": round(100.0 * len(exp_neg & top20_lose) / max(len(top20_lose), 1), 2),
                 "discovery_capture_gainers": sorted(disc_syms & top20_gain),
@@ -640,6 +738,7 @@ def verify_summary_readback(token: str, file_id: str, local_summary: dict[str, A
 
 def main() -> None:
     token = get_drive_token()
+    today_iso = datetime.now(IST).date().isoformat()
     incoming_id = os.environ["GDRIVE_INCOMING_FOLDER_ID"]
     market_data_id = get_parent_folder_id(token, incoming_id)
     test_folder_id = find_folder(token, market_data_id, "Audit_30D_Test")
@@ -647,22 +746,32 @@ def main() -> None:
         raise RuntimeError("Market_Data/Audit_30D_Test not found. Run sop_audit_30d.py first.")
 
     test_files = {f["name"]: f for f in list_folder_files(token, test_folder_id)}
-    nse_df = pd.read_csv(
+    nse_raw = pd.read_csv(
         io.BytesIO(download_bytes(token, test_files["ref_a_nse_30d_metrics.csv"]["id"])),
         low_memory=False,
     )
-    bse_df = pd.read_csv(
+    bse_raw = pd.read_csv(
         io.BytesIO(download_bytes(token, test_files["ref_a_bse_30d_metrics.csv"]["id"])),
         low_memory=False,
     )
+
+    # Hard future-date EOD guardrail
+    nse_future = int((nse_raw["trading_date"].astype(str) > today_iso).sum()) if not nse_raw.empty else 0
+    bse_future = int((bse_raw["trading_date"].astype(str) > today_iso).sum()) if not bse_raw.empty else 0
+    nse_df = nse_raw[nse_raw["trading_date"].astype(str) <= today_iso].copy()
+    bse_df = bse_raw[bse_raw["trading_date"].astype(str) <= today_iso].copy()
+
+    nse_max_dt = str(nse_df["trading_date"].max()) if not nse_df.empty else ""
+    bse_max_dt = str(bse_df["trading_date"].max()) if not bse_df.empty else ""
 
     ledger_id = find_research_ledger_folder(token)
     if not ledger_id:
         raise RuntimeError("Research_Ledger folder not found in Drive.")
     ledger_files = list_folder_files(token, ledger_id)
 
-    calls, cohort_registry, aux_registers = extract_ledger_records(token, ledger_files)
-    outcomes_df, failure_templates = reconcile_calls(calls, nse_df, bse_df)
+    calls, cohort_registry, aux_registers, data_integrity_issues = extract_ledger_records(token, ledger_files)
+    outcomes_df = reconcile_calls(calls, nse_df, bse_df)
+    failure_templates = build_dedup_failure_templates(outcomes_df)
     recall_rows = compute_top20_recall_and_capture(
         outcomes_df, nse_df, aux_registers["all_pre_cutoff_discovered_symbols"]
     )
@@ -671,18 +780,28 @@ def main() -> None:
     (OUT_DIR / "sop_v3_reconciled_outcomes.csv").write_bytes(csv_bytes)
     upload_or_update_file(token, test_folder_id, "sop_v3_reconciled_outcomes.csv", csv_bytes, "text/csv")
 
-    # Pooled deduplicated event stats (SOP §4 p.5)
-    pooled_dedup_count = 0
-    if not outcomes_df.empty:
-        pooled_dedup_count = int(
-            outcomes_df.drop_duplicates(subset=["symbol", "target_session", "direction"]).shape[0]
-        )
+    target_sessions = sorted([t for t in outcomes_df["target_session"].dropna().unique().tolist() if t]) if not outcomes_df.empty else []
+    pending_stale_archive = [t for t in target_sessions if nse_max_dt and nse_max_dt < t <= today_iso]
 
-    observed = outcomes_df[outcomes_df["outcome_status"] == "Observed_Final"] if not outcomes_df.empty else pd.DataFrame()
+    pooled_dedup_count = (
+        int(outcomes_df.drop_duplicates(subset=["symbol", "target_session", "direction"]).shape[0])
+        if not outcomes_df.empty
+        else 0
+    )
+
     summary = sanitize_json(
         {
             "generated_at_ist": datetime.now(IST).isoformat(),
             "sop_version": "TITAN_V3.0_Rev1_Section4_6_Reconciliation",
+            "archive_freshness": {
+                "step_a_archive_latest_date_nse": nse_max_dt or None,
+                "step_a_archive_latest_date_bse": bse_max_dt or None,
+                "today_ist": today_iso,
+                "target_sessions_in_scope": target_sessions,
+                "pending_due_to_stale_archive": pending_stale_archive,
+                "future_eod_rows_rejected_count": {"nse": nse_future, "bse": bse_future},
+            },
+            "data_integrity_issues": data_integrity_issues,
             "cohort_registry": cohort_registry,
             "total_frozen_calls_extracted": int(len(outcomes_df)),
             "pooled_deduplicated_event_count": pooled_dedup_count,
@@ -697,23 +816,25 @@ def main() -> None:
                 "rejected": len(aux_registers["rejected"]),
                 "cancellations": len(aux_registers["cancellations"]),
             },
-            "observed_direction_accuracy_pct": (
-                round(100.0 * float(observed["direction_correct"].dropna().mean()), 2)
-                if (not observed.empty and "direction_correct" in observed.columns and observed["direction_correct"].notna().any())
-                else None
-            ),
-            "pending_agent_failure_classification_count": len(failure_templates),
+            "performance_by_issuance_cohort": summarize_cohort_performance(outcomes_df),
+            "pending_agent_failure_classification_dedup_count": len(failure_templates),
             "failure_investigation_templates": failure_templates[:25],
             "top20_recall_by_session": recall_rows,
         }
     )
+
     summary_bytes = json.dumps(summary, indent=2).encode("utf-8")
-    (OUT_DIR / "sop_v3_recall_summary.json").write_bytes(summary_bytes)
     summary_fid = upload_or_update_file(
         token, test_folder_id, "sop_v3_recall_summary.json", summary_bytes, "application/json"
     )
     readback = verify_summary_readback(token, summary_fid, summary)
     summary["readback_verification"] = readback
+
+    final_bytes = json.dumps(summary, indent=2).encode("utf-8")
+    (OUT_DIR / "sop_v3_recall_summary.json").write_bytes(final_bytes)
+    upload_or_update_file(
+        token, test_folder_id, "sop_v3_recall_summary.json", final_bytes, "application/json"
+    )
     print(json.dumps(summary, indent=2))
 
 
