@@ -504,6 +504,10 @@ def apply_backward_ca_adjustments(
     if not ca_events or out.empty:
         return out, 0
 
+    for col in ["prev_close", "open", "high", "low", "close", "volume", "deliv_qty"]:
+        if col in out.columns:
+            out[col] = out[col].astype("float64")
+
     for ev in ca_events:
         sym, ex_dt, fac = ev["symbol"], ev["ex_date"], ev["price_factor"]
         sym_mask = out["symbol"].str.upper() == sym
