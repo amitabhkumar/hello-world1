@@ -1,0 +1,55 @@
+name: TITAN V3 Daily Production Pipeline
+
+on:
+  schedule:
+    # 21:15 IST daily (15:45 UTC) — prepares fresh EOD foundation before 22:00 IST Evening Discovery
+    - cron: "45 15 * * *"
+  workflow_dispatch:
+    inputs:
+      skip_reference_fetch:
+        description: "Skip fetch_reference_data.py (use existing Incoming feeds)"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  titan-daily-pipeline:
+    runs-on: ubuntu-latest
+    env:
+      GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+      GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+      GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+      GDRIVE_INCOMING_FOLDER_ID: ${{ secrets.GDRIVE_INCOMING_FOLDER_ID }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests pandas numpy reportlab
+
+      - name: Step 0 — Fetch Reference Data (CA, ETF, EQUITY_L, Sector Map)
+        if: ${{ inputs.skip_reference_fetch != true }}
+        continue-on-error: true
+        run: python -u titan/fetch_reference_data.py
+
+      - name: Step A — Reference A Math & Market-Data Digest (to Market_Data/Processed & Logs)
+        run: python -u titan/sop_audit_30d.py
+
+      - name: Step B — Section 4 & 6 Outcome & Recall Reconciliation (to Market_Data/Processed)
+        run: python -u titan/sop_reconcile_outcomes.py
+
+      - name: Step C — Deterministic PDF Renderer (to Daily_Reports)
+        run: python -u titan/titan_pdf_render.py
+
+      - name: Upload unified run artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: titan-v3-daily-production
+          path: |
+            audit_30d_output/
+            reconcile_output/
+            pdf_output/
