@@ -2,12 +2,17 @@ name: TITAN V3 Daily Production Pipeline
 
 on:
   schedule:
-    # 21:15 IST daily (15:45 UTC) — prepares fresh EOD foundation before 22:00 IST Evening Discovery
-    - cron: "45 15 * * *"
+    # 21:15 IST Mon-Fri (15:45 UTC) — prepares fresh EOD foundation before 22:00 IST Evening Discovery
+    - cron: "45 15 * * 1-5"
   workflow_dispatch:
     inputs:
       skip_reference_fetch:
         description: "Skip fetch_reference_data.py (use existing Incoming feeds)"
+        required: false
+        default: false
+        type: boolean
+      allow_stale_archive:
+        description: "Bypass IST Freshness Gate (only for manual weekend/holiday catch-up)"
         required: false
         default: false
         type: boolean
@@ -38,6 +43,39 @@ jobs:
 
       - name: Step A — Reference A Math & Market-Data Digest (to Market_Data/Processed & Logs)
         run: python -u titan/sop_audit_30d.py
+
+      - name: Post-Step-A IST Freshness Gate
+        if: ${{ inputs.allow_stale_archive != true }}
+        run: |
+          python - <<'PY'
+          import json
+          from datetime import datetime, timezone, timedelta
+
+          IST = timezone(timedelta(hours=5, minutes=30))
+          now_ist = datetime.now(IST)
+          today_str = now_ist.date().isoformat()
+
+          with open("audit_30d_output/sop_v3_latest_session_digest.json", "r", encoding="utf-8") as f:
+              digest = json.load(f)
+
+          latest_nse = digest.get("latest_trading_date")
+          latest_bse = digest.get("bse_latest_summary", {}).get("latest_bse_date")
+          print(f"IST Now: {now_ist.isoformat()} | Latest NSE: {latest_nse} | Latest BSE: {latest_bse}")
+
+          if not latest_nse or not latest_bse:
+              raise SystemExit("FRESHNESS GATE FAILED: Missing NSE or BSE latest trading date in digest.")
+
+          if latest_nse != latest_bse:
+              raise SystemExit(f"FRESHNESS GATE FAILED: Exchange date mismatch (NSE={latest_nse} vs BSE={latest_bse}).")
+
+          if now_ist.weekday() < 5 and now_ist.hour >= 19 and latest_nse < today_str:
+              raise SystemExit(
+                  f"FRESHNESS GATE FAILED: Archive is stale ({latest_nse} < {today_str}) after 19:00 IST. "
+                  "Ensure today's NSE/BSE EOD files are in Market_Data/Historical before running."
+              )
+
+          print("FRESHNESS GATE PASSED.")
+          PY
 
       - name: Step B — Section 4 & 6 Outcome & Recall Reconciliation (to Market_Data/Processed)
         run: python -u titan/sop_reconcile_outcomes.py
