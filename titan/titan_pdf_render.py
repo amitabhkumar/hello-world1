@@ -1,8 +1,7 @@
-"""TITAN MOMENTUM SOP V3.0 (Rev 1) — Deterministic PDF Renderer (Step C, SOP §5 p.6).
-- Reads frozen sop_v3_latest_session_digest.json and sop_v3_recall_summary.json from Market_Data/Audit_30D_Test.
-- Renders readable, structured PDFs (no LLM hallucination, 100% deterministic from frozen JSON).
-- Uploads PDFs to Market_Data/Audit_30D_Test, verifies non-zero size via Drive metadata readback,
-  and emits sop_v3_pdf_manifest.json with explicit status (Saved | Linked | Failed) and webViewLink."""
+"""TITAN MOMENTUM SOP V3.0 (Rev 1) — Production Deterministic PDF Renderer (Step C, SOP §5 p.6).
+- Reads frozen sop_v3_latest_session_digest.json and sop_v3_recall_summary.json from Market_Data/Processed.
+- Renders readable, structured PDFs (100% deterministic from frozen JSON).
+- Uploads PDFs and sop_v3_pdf_manifest.json to Daily_Reports, verifying non-zero size and webViewLink."""
 from __future__ import annotations
 
 import json
@@ -48,7 +47,7 @@ def get_parent_folder_id(token: str, folder_id: str) -> str:
     r.raise_for_status()
     parents = r.json().get("parents", [])
     if not parents:
-        raise RuntimeError("Could not resolve parent Market_Data folder.")
+        raise RuntimeError("Could not resolve parent folder.")
     return parents[0]
 
 
@@ -200,7 +199,7 @@ def render_market_prep_pdf(digest: dict[str, Any], out_path: Path) -> None:
     cf = digest.get("carry_forward", {})
 
     story: list[Any] = [
-        Paragraph(f"TITAN MOMENTUM SOP V3.0 (Rev 1) — Market Data Prep Digest", h1),
+        Paragraph("TITAN MOMENTUM SOP V3.0 (Rev 1) — Market Data Prep Digest", h1),
         Paragraph(
             f"<b>Run ID:</b> {rm.get('run_id')} | <b>Latest Session:</b> {rm.get('latest_completed_session')} | "
             f"<b>Target Session:</b> {rm.get('target_session')} | <b>Generated (IST):</b> {rm.get('generated_at_ist')}",
@@ -227,7 +226,6 @@ def render_market_prep_pdf(digest: dict[str, Any], out_path: Path) -> None:
         Spacer(1, 5),
     ]
 
-    # Baselines
     for title, key in [
         ("Same-Cutoff Baseline — Top 5 RVOL20 Positive Movers", "baseline_top5_rvol20_positive"),
         ("Same-Cutoff Baseline — Top 5 RVOL20 Negative Movers", "baseline_top5_rvol20_negative"),
@@ -244,7 +242,6 @@ def render_market_prep_pdf(digest: dict[str, Any], out_path: Path) -> None:
         story.append(make_table(rows))
         story.append(Spacer(1, 4))
 
-    # Top 20 Gainers & Losers
     for title, key in [
         ("Top 20 Ordinary EQ/BE Gainers", "top20_gainers_ordinary_eq_be"),
         ("Top 20 Ordinary EQ/BE Losers", "top20_losers_ordinary_eq_be"),
@@ -262,7 +259,6 @@ def render_market_prep_pdf(digest: dict[str, Any], out_path: Path) -> None:
         story.append(make_table(rows))
         story.append(Spacer(1, 4))
 
-    # Broad & Sectoral Indices
     story.append(Paragraph("Broad & Sectoral NSE Indices", h2))
     idx_rows = [["Index Name", "Close", "1D%", "2D%", "3D%", "5D%", "20D%"]]
     for r in digest.get("broad_and_sectoral_indices_latest", []):
@@ -311,7 +307,6 @@ def render_reconciliation_pdf(summary: dict[str, Any], out_path: Path) -> None:
         Spacer(1, 5),
     ]
 
-    # Performance by Issuance Cohort
     story.append(Paragraph("Performance Strictly Separated by Issuance Cohort (SOP §4 p.5 & §6 p.7)", h2))
     perf_rows = [[
         "Issuance Cohort", "Qualifies Recall", "Total", "Pending",
@@ -329,7 +324,6 @@ def render_reconciliation_pdf(summary: dict[str, Any], out_path: Path) -> None:
     story.append(make_table(perf_rows))
     story.append(Spacer(1, 5))
 
-    # Top-20 Recall & Discovery Capture
     story.append(Paragraph("Top-20 Recall (Pre-Open Issued Only) & Discovery Capture", h2))
     rec_rows = [[
         "Target Session", "Universe", "Pre-Open Calls",
@@ -347,7 +341,6 @@ def render_reconciliation_pdf(summary: dict[str, Any], out_path: Path) -> None:
     story.append(make_table(rec_rows))
     story.append(Spacer(1, 5))
 
-    # Deduplicated Failure Investigation Queue
     story.append(Paragraph("Deduplicated Failure Investigation Queue (Pending Agent Classification)", h2))
     fail_rows = [["Symbol", "Target Session", "Direction", "Signed 1D%", "Issuance Cohorts", "Appears In Runs", "Status"]]
     for f in summary.get("failure_investigation_templates", []):
@@ -365,11 +358,16 @@ def main() -> None:
     token = get_drive_token()
     incoming_id = os.environ["GDRIVE_INCOMING_FOLDER_ID"]
     market_data_id = get_parent_folder_id(token, incoming_id)
-    test_folder_id = find_folder(token, market_data_id, "Audit_30D_Test")
-    if not test_folder_id:
-        raise RuntimeError("Market_Data/Audit_30D_Test not found.")
+    root_id = get_parent_folder_id(token, market_data_id)
 
-    files = {f["name"]: f for f in list_folder_files(token, test_folder_id)}
+    processed_folder_id = find_folder(token, market_data_id, "Processed")
+    if not processed_folder_id:
+        raise RuntimeError("Market_Data/Processed not found.")
+    daily_reports_id = find_folder(token, root_id, "Daily_Reports")
+    if not daily_reports_id:
+        raise RuntimeError("Daily_Reports folder not found.")
+
+    files = {f["name"]: f for f in list_folder_files(token, processed_folder_id)}
     manifest: dict[str, Any] = {
         "generated_at_ist": datetime.now(IST).isoformat(),
         "sop_version": "TITAN_V3.0_Rev1_PDF_Renderer",
@@ -383,7 +381,7 @@ def main() -> None:
         out_path = OUT_DIR / pdf_name
         render_market_prep_pdf(digest, out_path)
         manifest["pdfs"].append(
-            upload_and_verify_file(token, test_folder_id, pdf_name, out_path.read_bytes(), "application/pdf")
+            upload_and_verify_file(token, daily_reports_id, pdf_name, out_path.read_bytes(), "application/pdf")
         )
 
     if "sop_v3_recall_summary.json" in files:
@@ -393,12 +391,12 @@ def main() -> None:
         out_path = OUT_DIR / pdf_name
         render_reconciliation_pdf(summary, out_path)
         manifest["pdfs"].append(
-            upload_and_verify_file(token, test_folder_id, pdf_name, out_path.read_bytes(), "application/pdf")
+            upload_and_verify_file(token, daily_reports_id, pdf_name, out_path.read_bytes(), "application/pdf")
         )
 
     manifest_bytes = json.dumps(manifest, indent=2).encode("utf-8")
     (OUT_DIR / "sop_v3_pdf_manifest.json").write_bytes(manifest_bytes)
-    upload_and_verify_file(token, test_folder_id, "sop_v3_pdf_manifest.json", manifest_bytes, "application/json")
+    upload_and_verify_file(token, daily_reports_id, "sop_v3_pdf_manifest.json", manifest_bytes, "application/json")
     print(json.dumps(manifest, indent=2))
 
 
