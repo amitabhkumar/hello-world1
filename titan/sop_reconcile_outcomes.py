@@ -1,15 +1,12 @@
-"""TITAN MOMENTUM SOP V3.0 (Rev 1) — Section 4 & 6 Outcome & Recall Reconciliation (Step B, Final).
+"""TITAN MOMENTUM SOP V3.0 (Rev 1) — Production Section 4 & 6 Outcome & Recall Reconciliation (Step B).
+- Reads Reference A EOD tables from Market_Data/Processed and frozen Research_Ledger JSONs.
 - Hard guardrail: rejects any EOD row with trading_date > today_ist.
 - Discloses Step A archive freshness (step_a_archive_latest_date_nse/bse, pending_due_to_stale_archive).
 - Classifies frozen Research_Ledger JSONs into issuance cohorts:
     pre_open_issued | frozen_unissued | late_issued | reconstructed
   Only pre_open_issued qualifies for prospective Top-20 recall (SOP §4 p.5, §6 p.7).
-- Validates strict YYYY-MM-DD target_session (flags free-text under data_integrity_issues).
-- Reports performance strictly separated by issuance_cohort (pooled deduplicated primary + run-level).
-- Deduplicates failure_investigation_templates on (symbol, target_session, direction) with appears_in_runs.
-- Normalizes placement (Headline/Flagged) and cohort_mode (EVENING/MORNING/OTHER).
-- Adds recall_attribution per Top-20 recall hit (genuinely_new_for_session vs carry_forward_continuation).
-- Persists Drive readback verification into sop_v3_recall_summary.json."""
+- Writes sop_v3_reconciled_outcomes.csv and sop_v3_recall_summary.json to Market_Data/Processed
+  with persisted Drive readback verification."""
 from __future__ import annotations
 
 import io
@@ -207,7 +204,6 @@ def normalize_cohort_mode(val: Any, filename: str) -> str:
 
 
 def parse_target_date(val: Any) -> tuple[str, bool]:
-    """Returns (extracted_YYYY_MM_DD, is_strict_iso)."""
     s = str(val or "").strip()
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
         return (s, True)
@@ -571,7 +567,6 @@ def reconcile_calls(
 
 
 def build_dedup_failure_templates(outcomes_df: pd.DataFrame) -> list[dict[str, Any]]:
-    """SOP §4 p.5: Deduplicate unchanged issuer-event-target repeats in failure investigation queue."""
     if outcomes_df.empty or "failure_stage_status" not in outcomes_df.columns:
         return []
     fails = outcomes_df[outcomes_df["failure_stage_status"] == "Pending_Agent_Classification"]
@@ -604,7 +599,6 @@ def build_dedup_failure_templates(outcomes_df: pd.DataFrame) -> list[dict[str, A
 
 
 def summarize_cohort_performance(outcomes_df: pd.DataFrame) -> dict[str, Any]:
-    """SOP §4 p.5 & §6 p.7: Strictly separate pre_open_issued, frozen_unissued, and late_issued."""
     perf: dict[str, Any] = {}
     if outcomes_df.empty:
         return perf
@@ -741,21 +735,20 @@ def main() -> None:
     today_iso = datetime.now(IST).date().isoformat()
     incoming_id = os.environ["GDRIVE_INCOMING_FOLDER_ID"]
     market_data_id = get_parent_folder_id(token, incoming_id)
-    test_folder_id = find_folder(token, market_data_id, "Audit_30D_Test")
-    if not test_folder_id:
-        raise RuntimeError("Market_Data/Audit_30D_Test not found. Run sop_audit_30d.py first.")
+    processed_folder_id = find_folder(token, market_data_id, "Processed")
+    if not processed_folder_id:
+        raise RuntimeError("Market_Data/Processed not found. Run sop_audit_30d.py first.")
 
-    test_files = {f["name"]: f for f in list_folder_files(token, test_folder_id)}
+    proc_files = {f["name"]: f for f in list_folder_files(token, processed_folder_id)}
     nse_raw = pd.read_csv(
-        io.BytesIO(download_bytes(token, test_files["ref_a_nse_30d_metrics.csv"]["id"])),
+        io.BytesIO(download_bytes(token, proc_files["ref_a_nse_30d_metrics.csv"]["id"])),
         low_memory=False,
     )
     bse_raw = pd.read_csv(
-        io.BytesIO(download_bytes(token, test_files["ref_a_bse_30d_metrics.csv"]["id"])),
+        io.BytesIO(download_bytes(token, proc_files["ref_a_bse_30d_metrics.csv"]["id"])),
         low_memory=False,
     )
 
-    # Hard future-date EOD guardrail
     nse_future = int((nse_raw["trading_date"].astype(str) > today_iso).sum()) if not nse_raw.empty else 0
     bse_future = int((bse_raw["trading_date"].astype(str) > today_iso).sum()) if not bse_raw.empty else 0
     nse_df = nse_raw[nse_raw["trading_date"].astype(str) <= today_iso].copy()
@@ -778,7 +771,7 @@ def main() -> None:
 
     csv_bytes = outcomes_df.to_csv(index=False).encode("utf-8")
     (OUT_DIR / "sop_v3_reconciled_outcomes.csv").write_bytes(csv_bytes)
-    upload_or_update_file(token, test_folder_id, "sop_v3_reconciled_outcomes.csv", csv_bytes, "text/csv")
+    upload_or_update_file(token, processed_folder_id, "sop_v3_reconciled_outcomes.csv", csv_bytes, "text/csv")
 
     target_sessions = sorted([t for t in outcomes_df["target_session"].dropna().unique().tolist() if t]) if not outcomes_df.empty else []
     pending_stale_archive = [t for t in target_sessions if nse_max_dt and nse_max_dt < t <= today_iso]
@@ -825,7 +818,7 @@ def main() -> None:
 
     summary_bytes = json.dumps(summary, indent=2).encode("utf-8")
     summary_fid = upload_or_update_file(
-        token, test_folder_id, "sop_v3_recall_summary.json", summary_bytes, "application/json"
+        token, processed_folder_id, "sop_v3_recall_summary.json", summary_bytes, "application/json"
     )
     readback = verify_summary_readback(token, summary_fid, summary)
     summary["readback_verification"] = readback
@@ -833,7 +826,7 @@ def main() -> None:
     final_bytes = json.dumps(summary, indent=2).encode("utf-8")
     (OUT_DIR / "sop_v3_recall_summary.json").write_bytes(final_bytes)
     upload_or_update_file(
-        token, test_folder_id, "sop_v3_recall_summary.json", final_bytes, "application/json"
+        token, processed_folder_id, "sop_v3_recall_summary.json", final_bytes, "application/json"
     )
     print(json.dumps(summary, indent=2))
 
