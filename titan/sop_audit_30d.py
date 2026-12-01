@@ -4,6 +4,8 @@
 - Computes all Reference A metrics (ret_1d/2d/3d/5d/20d, RVOL20, deliv_ratio20, MA20/50, 20/50/252d
   breakouts & breakdowns) with explicit *_na_reason strings for every null numeric field.
 - Resolves ISIN (sec_list -> EQUITY_L -> BSE Bhavcopy cross-match) with isin_na_reason fallback.
+- Excludes ETFs, REITs/InvITs, and Rights Entitlements (-RE/-RT suffix, ISIN type 20, or name match)
+  from ordinary-equity baselines while preserving all rows in the full 30-day CSVs.
 - Auto-loads Incoming reference feeds (ca_feed_*.csv, etf_list_*.csv, symbol_sector_map.csv)
   with full backward CA adjustment (price * factor, volume / factor) and sector_map_coverage stats.
 - Writes CSVs & compact digest to Market_Data/Processed, summary to Logs, and local audit_30d_output/."""
@@ -38,6 +40,9 @@ ETF_SYM_RE = re.compile(
     r"(BEES|IETF|ETF|LIQUID|LOWVOL|LARGEMID|MAKEINDIA|ELMDIV|MID150|SMALL250|ALPHA50|MOM100|GILT)$",
     re.IGNORECASE,
 )
+RIGHTS_SYM_RE = re.compile(r"-(RE\d*|RT\d*)$", re.IGNORECASE)
+RIGHTS_ISIN_RE = re.compile(r"^IN[EF][A-Z0-9]{4}20\d{3}$", re.IGNORECASE)
+RIGHTS_NAME_RE = re.compile(r"\bRIGHTS?\s*ENTITLEMENT\b", re.IGNORECASE)
 
 PRIORITY_INDICES = [
     "Nifty 50",
@@ -407,6 +412,7 @@ def load_incoming_reference_data(
                     "price_band": band_val,
                     "isin": isin_val or None,
                     "is_etf_name": bool(ETF_NAME_RE.search(sec_name)),
+                    "is_rights_name": bool(RIGHTS_NAME_RE.search(sec_name)),
                 }
 
     if eq_list_file:
@@ -884,7 +890,20 @@ def compute_nse_all_series_30d(
 
     sec_info = ref_data["sec_info"]
     official_etfs = ref_data["official_etfs"]
-    out["is_etf_or_non_ordinary"] = out["symbol"].apply(
+    bse_isin_map = ref_data.get("bse_isin_map", {})
+
+    def _is_rights_entitlement(sym: str) -> bool:
+        su = str(sym).strip().upper()
+        info = sec_info.get(su, {})
+        isin_val = str(info.get("isin") or bse_isin_map.get(su) or "").strip().upper()
+        return (
+            bool(RIGHTS_SYM_RE.search(su))
+            or bool(RIGHTS_ISIN_RE.match(isin_val))
+            or bool(info.get("is_rights_name", False))
+        )
+
+    out["is_rights_entitlement"] = out["symbol"].apply(_is_rights_entitlement)
+    out["is_etf_or_non_ordinary"] = out["is_rights_entitlement"] | out["symbol"].apply(
         lambda s: (s.upper() in official_etfs)
         or bool(sec_info.get(s.upper(), {}).get("is_etf_name", False))
         or bool(ETF_SYM_RE.search(s))
@@ -1466,6 +1485,7 @@ def build_latest_session_digest(
                     "nse_valid_all_series": int(len(day)),
                     "nse_ordinary_eq_be_screened": int(len(eq_ord)),
                     "etf_or_non_ordinary_excluded": int((day["is_eq_be"] & day["is_etf_or_non_ordinary"]).sum()),
+                    "rights_entitlements_excluded": int((day["is_eq_be"] & day["is_rights_entitlement"]).sum()),
                     "ca_quarantined_unadjusted": int(len(ca_anomalies)),
                 },
             },
@@ -1476,9 +1496,9 @@ def build_latest_session_digest(
                 "sme_in_top20_baselines": False,
                 "bse_in_top20_baselines": False,
                 "etf_exclusion_method": (
-                    "official_etf_list + tightened_name_regex + symbol_regex"
+                    "official_etf_list + tightened_name_regex + symbol_regex + rights_entitlement_filter(-RE/-RT/ISIN-20)"
                     if ref_data["sources"]["official_etf_list"]
-                    else "tightened_name_regex + symbol_regex (official ETF list not yet in Incoming)"
+                    else "tightened_name_regex + symbol_regex + rights_entitlement_filter(-RE/-RT/ISIN-20) (official ETF list not yet in Incoming)"
                 ),
                 "special_sessions_source": "hardcoded_until_calendar_feed",
                 "special_sessions_excluded": sorted(SPECIAL_SESSIONS),
