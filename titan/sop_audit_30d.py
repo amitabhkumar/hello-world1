@@ -1,4 +1,4 @@
-"""TITAN MOMENTUM SOP V3.0 (Rev 1) — Final Hardened Reference A Math & Record-Contract Engine.
+"""TITAN MOMENTUM SOP V3.0 (Rev 1) — Production Reference A Math & Record-Contract Engine (Step A).
 - Strict ISO YYYY-MM-DD parsing before dayfirst=True (prevents BSE month/day swap) + future-date guardrail.
 - Uses internal DATE1/TradDt as authoritative trading date with md5Checksum/size duplicate-vs-republish check.
 - Computes all Reference A metrics (ret_1d/2d/3d/5d/20d, RVOL20, deliv_ratio20, MA20/50, 20/50/252d
@@ -6,10 +6,7 @@
 - Resolves ISIN (sec_list -> EQUITY_L -> BSE Bhavcopy cross-match) with isin_na_reason fallback.
 - Auto-loads Incoming reference feeds (ca_feed_*.csv, etf_list_*.csv, symbol_sector_map.csv)
   with full backward CA adjustment (price * factor, volume / factor) and sector_map_coverage stats.
-- Emits run_metadata, declared_universe, 9-route route_coverage (complete=False), band_change_effective_for_session,
-  deep Research_Ledger carry_forward (nested warnings_audit, pending_by_session_date, stale_pending_count),
-  broad + sectoral indices without truncation, and Drive readback verification.
-- Writes ONLY to Market_Data/Audit_30D_Test on Drive and local audit_30d_output/."""
+- Writes CSVs & compact digest to Market_Data/Processed, summary to Logs, and local audit_30d_output/."""
 from __future__ import annotations
 
 import io
@@ -116,7 +113,7 @@ def get_parent_folder_id(token: str, folder_id: str) -> str:
     r.raise_for_status()
     parents = r.json().get("parents", [])
     if not parents:
-        raise RuntimeError("Could not resolve parent Market_Data folder.")
+        raise RuntimeError("Could not resolve parent folder.")
     return parents[0]
 
 
@@ -317,8 +314,6 @@ def pick_latest_incoming(
 
 
 def extract_internal_trade_date(df: pd.DataFrame, date_candidates: list[str]) -> str | None:
-    """Parse strict ISO YYYY-MM-DD first (prevents dayfirst=True from swapping BSE month/day),
-    then fall back to DD-Mon-YYYY / DD-MM-YYYY for NSE."""
     dcol = pick_col(df, date_candidates)
     if not dcol:
         return None
@@ -327,7 +322,6 @@ def extract_internal_trade_date(df: pd.DataFrame, date_candidates: list[str]) ->
         return None
     raw_val = vals.mode().iloc[0]
 
-    # 1. Strict ISO YYYY-MM-DD (BSE TradDt / BizDt)
     m_iso = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:\b|T|\s)", raw_val)
     if m_iso:
         try:
@@ -335,7 +329,6 @@ def extract_internal_trade_date(df: pd.DataFrame, date_candidates: list[str]) ->
         except ValueError:
             pass
 
-    # 2. Explicit non-ISO formats (NSE DD-Mon-YYYY, DD-MM-YYYY)
     for fmt in ("%d-%b-%Y", "%d-%B-%Y", "%d-%m-%Y", "%d/%m/%Y", "%Y%m%d"):
         try:
             return datetime.strptime(raw_val, fmt).strftime("%Y-%m-%d")
@@ -1530,11 +1523,14 @@ def main() -> None:
     token = get_drive_token()
     incoming_id = os.environ["GDRIVE_INCOMING_FOLDER_ID"]
     market_data_id = get_parent_folder_id(token, incoming_id)
+    root_id = get_parent_folder_id(token, market_data_id)
     historical_id = find_folder(token, market_data_id, "Historical")
     if not historical_id:
         raise RuntimeError("Market_Data/Historical folder not found.")
 
-    test_folder_id = find_or_create_folder(token, market_data_id, "Audit_30D_Test")
+    processed_folder_id = find_or_create_folder(token, market_data_id, "Processed")
+    logs_folder_id = find_or_create_folder(token, root_id, "Logs")
+
     hist_files = list_folder_files(token, historical_id)
     incoming_files = list_folder_files(token, incoming_id)
     today_iso = datetime.now(IST).date().isoformat()
@@ -1573,12 +1569,12 @@ def main() -> None:
     ]:
         raw_csv = df.to_csv(index=False).encode("utf-8")
         (OUT_DIR / fname).write_bytes(raw_csv)
-        upload_or_update_file(token, test_folder_id, fname, raw_csv, "text/csv")
+        upload_or_update_file(token, processed_folder_id, fname, raw_csv, "text/csv")
 
     digest_bytes = json.dumps(digest, indent=2, default=str).encode("utf-8")
     (OUT_DIR / "sop_v3_latest_session_digest.json").write_bytes(digest_bytes)
     digest_file_id = upload_or_update_file(
-        token, test_folder_id, "sop_v3_latest_session_digest.json", digest_bytes, "application/json"
+        token, processed_folder_id, "sop_v3_latest_session_digest.json", digest_bytes, "application/json"
     )
 
     readback = verify_drive_readback(token, digest_file_id, digest)
@@ -1586,8 +1582,9 @@ def main() -> None:
     summary = sanitize_json(
         {
             "generated_at_ist": datetime.now(IST).isoformat(),
-            "sop_version": "TITAN_V3.0_Rev1_Final",
-            "test_drive_folder": "Market_Data/Audit_30D_Test",
+            "sop_version": "TITAN_V3.0_Rev1_Production",
+            "output_drive_folder": "Market_Data/Processed",
+            "logs_drive_folder": "Logs",
             "readback_verification": readback,
             "duplicate_files_skipped": integrity_log["duplicate_files_skipped"],
             "date_republished": integrity_log["date_republished"],
@@ -1624,7 +1621,7 @@ def main() -> None:
     summary_bytes = json.dumps(summary, indent=2).encode("utf-8")
     (OUT_DIR / "sop_audit_30d_summary.json").write_bytes(summary_bytes)
     upload_or_update_file(
-        token, test_folder_id, "sop_audit_30d_summary.json", summary_bytes, "application/json"
+        token, logs_folder_id, "sop_audit_30d_summary.json", summary_bytes, "application/json"
     )
     print(json.dumps(summary, indent=2))
 
