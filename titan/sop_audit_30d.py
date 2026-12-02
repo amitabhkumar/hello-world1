@@ -8,6 +8,8 @@
   from ordinary-equity baselines while preserving all rows in the full 30-day CSVs.
 - Auto-loads Incoming reference feeds (ca_feed_*.csv, etf_list_*.csv, symbol_sector_map.csv)
   with full backward CA adjustment (price * factor, volume / factor) and sector_map_coverage stats.
+- Pre-filters Incoming NSE feeds (bulk_deals, block_deals, ca_feed, eq_band_changes, announcements)
+  for shortlisted + carried-forward symbols into digest['incoming_evidence'] (0 LLM credits).
 - Writes CSVs & compact digest to Market_Data/Processed, summary to Logs, and local audit_30d_output/."""
 from __future__ import annotations
 
@@ -1330,6 +1332,94 @@ def build_route_coverage(
     }
 
 
+def build_incoming_evidence(
+    token: str,
+    incoming_files: list[dict[str, Any]],
+    digest: dict[str, Any],
+) -> dict[str, Any]:
+    """Pre-filter Market_Data/Incoming/ feeds for shortlisted + carried-forward symbols (0 LLM credits)."""
+    target_symbols: set[str] = set()
+    for key in (
+        "baseline_top5_rvol20_positive",
+        "baseline_top5_rvol20_negative",
+        "top20_gainers_ordinary_eq_be",
+        "top20_losers_ordinary_eq_be",
+    ):
+        for row in digest.get(key, []) or []:
+            sym = str(row.get("symbol", "")).strip().upper()
+            if sym:
+                target_symbols.add(sym)
+
+    cf = digest.get("carry_forward", {}) or {}
+    for sym in (cf.get("headline_symbols", []) or []) + (cf.get("flagged_symbols", []) or []):
+        if sym:
+            target_symbols.add(str(sym).strip().upper())
+
+    if not target_symbols:
+        return {"status": "skipped", "reason": "No target symbols found in digest"}
+
+    sorted_files = sorted(
+        incoming_files,
+        key=lambda f: f.get("modifiedTime", ""),
+        reverse=True,
+    )
+
+    def latest_match(prefix: str, ext: str) -> dict[str, Any] | None:
+        for f in sorted_files:
+            name = f.get("name", "")
+            if name.lower().startswith(prefix.lower()) and name.lower().endswith(ext.lower()):
+                return f
+        return None
+
+    def filter_csv(file_meta: dict[str, Any] | None, max_rows: int = 30) -> dict[str, Any]:
+        if not file_meta:
+            return {"file": None, "match_count": 0, "matches": []}
+        try:
+            raw_bytes = download_bytes(token, file_meta["id"])
+            df = pd.read_csv(io.BytesIO(raw_bytes))
+            df.columns = [str(c).strip() for c in df.columns]
+            sym_col = next(
+                (c for c in df.columns if re.search(r"symbol|scrip|ticker", c, re.I)),
+                None,
+            )
+            if not sym_col:
+                return {
+                    "file": file_meta["name"],
+                    "modified_time": file_meta.get("modifiedTime"),
+                    "match_count": 0,
+                    "matches": [],
+                    "note": "symbol column not found",
+                }
+            mask = df[sym_col].astype(str).str.strip().str.upper().isin(target_symbols)
+            sub = df.loc[mask].head(max_rows).fillna("")
+            return {
+                "file": file_meta["name"],
+                "modified_time": file_meta.get("modifiedTime"),
+                "match_count": int(mask.sum()),
+                "matches": sub.to_dict(orient="records"),
+            }
+        except Exception as exc:
+            return {
+                "file": file_meta["name"],
+                "modified_time": file_meta.get("modifiedTime"),
+                "error": str(exc),
+                "match_count": 0,
+                "matches": [],
+            }
+
+    return sanitize_json(
+        {
+            "status": "loaded",
+            "symbols_checked_count": len(target_symbols),
+            "bulk_deals": filter_csv(latest_match("bulk_deals_", ".csv")),
+            "block_deals": filter_csv(latest_match("block_deals_", ".csv")),
+            "ca_feed": filter_csv(latest_match("ca_feed_", ".csv")),
+            "eq_band_changes": filter_csv(latest_match("eq_band_changes_", ".csv")),
+            "announcements": filter_csv(latest_match("announcements_", ".csv"), max_rows=40),
+        }
+    )
+
+
 def verify_drive_readback(
     token: str, file_id: str, local_digest: dict[str, Any]
 ) -> dict[str, Any]:
@@ -1582,6 +1672,11 @@ def main() -> None:
         nse_df, bse_df, idx_df, ref_data, carry_forward, integrity_log, ca_applied
     )
 
+    try:
+        digest["incoming_evidence"] = build_incoming_evidence(token, incoming_files, digest)
+    except Exception as e:
+        digest["incoming_evidence"] = {"status": "error", "error": str(e)}
+
     for fname, df in [
         ("ref_a_nse_30d_metrics.csv", nse_df),
         ("ref_a_bse_30d_metrics.csv", bse_df),
@@ -1612,6 +1707,7 @@ def main() -> None:
             "sector_map_coverage": digest.get("sector_map_coverage", {}),
             "route_coverage_summary": digest.get("route_coverage", {}).get("summary", {}),
             "ca_feed_status": digest.get("ca_feed_status", {}),
+            "incoming_evidence_status": digest.get("incoming_evidence", {}).get("status"),
             "carry_forward_warnings_audit": carry_forward.get("warnings_audit", {}),
             "carry_forward_stale_pending_count": carry_forward.get("stale_pending_count", 0),
             "carry_forward_pending_by_session_date": carry_forward.get("pending_by_session_date", {}),
