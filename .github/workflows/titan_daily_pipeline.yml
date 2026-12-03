@@ -2,8 +2,12 @@ name: TITAN V3 Daily Production Pipeline
 
 on:
   schedule:
-    # 21:15 IST Mon-Fri (15:45 UTC) — prepares fresh EOD foundation before 22:00 IST Evening Discovery
-    - cron: "45 15 * * 1-5"
+    # 08:16 IST Mon-Fri (02:46 UTC) — finishes ~08:21 IST (before 08:30 IST Morning Scan)
+    - cron: "46 2 * * 1-5"
+    # 21:40 IST Mon-Fri (16:10 UTC) — finishes ~21:46 IST (after 21:00-21:06 IST downloads, before 22:00 IST Evening Scan)
+    - cron: "10 16 * * 1-5"
+    # 07:45 IST Sat (02:15 UTC) — finishes ~07:50 IST (before 08:00 IST Weekly Review)
+    - cron: "15 2 * * 6"
   workflow_dispatch:
     inputs:
       skip_reference_fetch:
@@ -71,7 +75,7 @@ jobs:
           if now_ist.weekday() < 5 and now_ist.hour >= 19 and latest_nse < today_str:
               raise SystemExit(
                   f"FRESHNESS GATE FAILED: Archive is stale ({latest_nse} < {today_str}) after 19:00 IST. "
-                  "Ensure today's NSE/BSE EOD files are in Market_Data/Historical before running."
+                  "Ensure today's NSE/BSE EOD files are in Market_Data/Historical or Market_Data/Incoming before running."
               )
 
           print("FRESHNESS GATE PASSED.")
