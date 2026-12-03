@@ -9,9 +9,9 @@ on:
   push:
     paths: ['.github/workflows/nse_deals_recovery.yml']
   schedule:
-    - cron: '43 2 * * 1-5'   # 08:13 IST Mon-Fri (Morning Scan 08:30)
-    - cron: '35 15 * * 1-5'  # 21:05 IST Mon-Fri (Before 21:40 TITAN pipeline)
-    - cron: '11 2 * * 6'     # 07:41 IST Sat     (Weekly Review 08:00)
+    - cron: '25 15 * * 1-5'   # 20:55 IST Mon-Fri (Evening EOD deals)
+    - cron: '50 1 * * 1-5'    # 07:20 IST Mon-Fri (Morning check)
+    - cron: '20 1 * * 6'      # 06:50 IST Sat     (Weekly refresh)
 
 permissions:
   contents: read
