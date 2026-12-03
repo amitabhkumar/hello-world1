@@ -10,7 +10,7 @@
   with full backward CA adjustment (price * factor, volume / factor) and sector_map_coverage stats.
 - Pre-filters Incoming NSE feeds (bulk_deals, block_deals, ca_feed, eq_band_changes, announcements)
   for shortlisted + carried-forward symbols into digest['incoming_evidence'] with ZERO row truncation.
-- Preserves parent Research_Ledger pending counts & date buckets without zeroing out.
+- Preserves parent Research_Ledger pending_triage counts, stale split & date buckets without zeroing out.
 - Attaches latest-date peer 1/3/5/20-session returns in digest['peer_context'].
 - Reads EOD Bhavcopies & Indices from both Market_Data/Historical and Market_Data/Incoming.
 - Writes CSVs & compact digest to Market_Data/Processed, summary to Logs, and local audit_30d_output/."""
@@ -1147,10 +1147,10 @@ def load_research_ledger_continuity(token: str) -> dict[str, Any]:
     flagged = raw.get("flagged_cards") or raw.get("flagged") or []
     developing = raw.get("developing") or []
 
-    # Collect pending items from all valid SOP V3.0 list keys
+    # 1. Collect item-level pending arrays across all SOP V3.0 keys
     pending_list: list[Any] = []
     pending_source_path = "none"
-    for key in ("pending", "pending_research", "pending_items", "inherited_pending"):
+    for key in ("pending", "pending_work", "pending_research", "pending_items", "inherited_pending"):
         val = raw.get(key)
         if isinstance(val, list) and len(val) > len(pending_list):
             pending_list = val
@@ -1158,17 +1158,30 @@ def load_research_ledger_continuity(token: str) -> dict[str, Any]:
 
     ow = raw.get("outstanding_work") if isinstance(raw.get("outstanding_work"), dict) else {}
     cf_parent = raw.get("carry_forward") if isinstance(raw.get("carry_forward"), dict) else {}
+    pt_parent = raw.get("pending_triage") if isinstance(raw.get("pending_triage"), dict) else {}
+    ria_parent = raw.get("research_item_accounting") if isinstance(raw.get("research_item_accounting"), dict) else {}
+
     for container_name, container in [("outstanding_work", ow), ("carry_forward", cf_parent)]:
-        for key in ("pending", "pending_research", "pending_items", "inherited_pending"):
+        for key in ("pending", "pending_work", "pending_research", "pending_items", "inherited_pending"):
             val = container.get(key)
             if isinstance(val, list) and len(val) > len(pending_list):
                 pending_list = val
                 pending_source_path = f"{container_name}.{key}"
 
-    # Preserve bucketed counts if the parent ledger stored summarized date buckets instead of a full array
+    # 2. Preserve bucketed counts from pending_triage.date_buckets (list of dicts) or dict-based buckets
     parent_buckets: dict[str, int] = {}
     bucket_source_path = "derived_from_pending_list"
-    for container_name, container in [("top_level", raw), ("carry_forward", cf_parent), ("outstanding_work", ow)]:
+
+    if isinstance(pt_parent.get("date_buckets"), list):
+        parsed_pt_buckets: dict[str, int] = {}
+        for item in pt_parent["date_buckets"]:
+            if isinstance(item, dict) and item.get("session_date") and isinstance(item.get("count"), (int, float)):
+                parsed_pt_buckets[str(item["session_date"])] = int(item["count"])
+        if sum(parsed_pt_buckets.values()) > sum(parent_buckets.values()):
+            parent_buckets = parsed_pt_buckets
+            bucket_source_path = "top_level.pending_triage.date_buckets"
+
+    for container_name, container in [("top_level", raw), ("carry_forward", cf_parent), ("outstanding_work", ow), ("pending_triage", pt_parent)]:
         for bkey in ("pending_by_session_date", "inherited_pending_by_date", "pending_buckets"):
             bval = container.get(bkey)
             if isinstance(bval, dict) and bval:
@@ -1178,11 +1191,21 @@ def load_research_ledger_continuity(token: str) -> dict[str, Any]:
                     bucket_source_path = f"{container_name}.{bkey}"
 
     parent_reported_total = 0
-    for container in (raw, cf_parent, ow):
-        for ckey in ("pending_total_count", "inherited_pending_count", "pending_count", "stale_pending_count"):
+    for container in (raw, cf_parent, ow, pt_parent, ria_parent):
+        for ckey in ("total", "pending_total_count", "inherited_pending_count", "pending_count", "historical_pending_separate"):
             cval = container.get(ckey)
             if isinstance(cval, (int, float)) and int(cval) > parent_reported_total:
                 parent_reported_total = int(cval)
+
+    parent_reported_stale: int | None = None
+    for container in (pt_parent, cf_parent, ow, raw):
+        for skey in ("stale", "stale_pending_count"):
+            sval = container.get(skey)
+            if isinstance(sval, (int, float)) and int(sval) > 0:
+                parent_reported_stale = int(sval)
+                break
+        if parent_reported_stale is not None:
+            break
 
     promoted_warnings: list[dict[str, Any]] = []
     raw_warning_count = 0
@@ -1243,7 +1266,7 @@ def load_research_ledger_continuity(token: str) -> dict[str, Any]:
             stale_items.append(
                 {
                     "event_id": p.get("event_id"),
-                    "issuer": p.get("issuer"),
+                    "issuer": p.get("issuer") or p.get("symbol"),
                     "next_checkpoint": p.get("next_checkpoint"),
                     "checkpoint_date_parsed": cp_date.isoformat(),
                     "days_overdue": (today_ist - cp_date).days,
@@ -1253,14 +1276,18 @@ def load_research_ledger_continuity(token: str) -> dict[str, Any]:
             upcoming_count += 1
 
     # Reconcile list-derived vs parent-summarized buckets so pending work never silently resets to 0
-    if sum(parent_buckets.values()) > sum(pending_by_date.values()):
+    if sum(parent_buckets.values()) >= sum(pending_by_date.values()) and parent_buckets:
         final_buckets = dict(sorted(parent_buckets.items(), reverse=True))
     else:
         final_buckets = dict(sorted(pending_by_date.items(), reverse=True))
 
     final_pending_total = max(len(pending_list), sum(final_buckets.values()), parent_reported_total)
-    final_stale_count = len(stale_items)
-    if final_stale_count == 0 and final_buckets:
+    if parent_reported_stale is not None:
+        final_stale_count = parent_reported_stale
+    elif stale_items:
+        final_stale_count = len(stale_items)
+    else:
+        final_stale_count = 0
         for dt_str, cnt in final_buckets.items():
             parsed_bdt = parse_checkpoint_date(dt_str)
             if parsed_bdt is not None and parsed_bdt < today_ist:
@@ -1307,6 +1334,7 @@ def load_research_ledger_continuity(token: str) -> dict[str, Any]:
             "bucket_source_path": bucket_source_path,
             "bucket_sum": sum(final_buckets.values()),
             "parent_reported_total": parent_reported_total,
+            "parent_reported_stale": parent_reported_stale,
             "opening_balance_preserved": final_pending_total,
         },
         "stale_pending_sample": stale_items[:15],
@@ -1545,7 +1573,8 @@ def build_incoming_evidence(
                     "note": "symbol column not found",
                 }
             mask = df[sym_col].astype(str).str.strip().str.upper().isin(target_symbols)
-            sub = df.loc[mask].fillna("")
+            filtered = df.loc[mask].copy()
+            sub = filtered.astype(object).where(pd.notna(filtered), "")
             return {
                 "file": file_meta["name"],
                 "modified_time": file_meta.get("modifiedTime"),
