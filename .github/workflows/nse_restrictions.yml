@@ -9,9 +9,9 @@ on:
   push:
     paths: ['nse_automation/**', '.github/workflows/nse_restrictions.yml']
   schedule:
-    - cron: '41 2 * * 1-5'   # 08:11 IST Mon-Fri (Morning Scan 08:30)
-    - cron: '34 15 * * 1-5'  # 21:04 IST Mon-Fri (Before 21:40 TITAN pipeline)
-    - cron: '9 2 * * 6'      # 07:39 IST Sat     (Weekly Review 08:00)
+    - cron: '52 1 * * 1-5'   # 07:22 IST Mon-Fri (Morning: before 08:00 TITAN pipeline)
+    - cron: '24 15 * * 1-5'  # 20:54 IST Mon-Fri (Evening: before 21:30 TITAN pipeline)
+    - cron: '22 1 * * 6'     # 06:52 IST Sat     (Weekly: before 07:30 TITAN pipeline)
 
 permissions:
   contents: read
