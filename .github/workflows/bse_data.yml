@@ -17,10 +17,10 @@ on:
         type: string
         default: all
   schedule:
-    - cron: '35 2 * * *'      # 08:05 IST Daily (Morning: gated by calendar/special_sessions)
-    - cron: '37 10 * * *'     # 16:07 IST Daily (Post-market: gated by calendar/special_sessions)
-    - cron: '51 15 * * *'     # 21:21 IST Daily (Evening discovery: runs daily per SOP V3.0)
-    - cron: '21 1 * * 6'      # 06:51 IST Sat   (Weekly refresh: shareholding, var_margin, calendar)
+    - cron: '35 2 * * *'      # 08:05 IST Daily   (Morning: gated by calendar/special_sessions)
+    - cron: '37 10 * * *'     # 16:07 IST Daily   (Post-market: gated by calendar/special_sessions)
+    - cron: '36 15 * * 1-5'   # 21:06 IST Mon-Fri (Evening discovery: before 21:40 TITAN pipeline)
+    - cron: '21 1 * * 6'      # 06:51 IST Sat     (Weekly refresh: shareholding, var_margin, calendar)
 
 permissions:
   contents: read
@@ -77,7 +77,7 @@ jobs:
               elif cron == '37 10 * * *':
                   selected = 'market_quotes,announcements'
                   should_run = is_trading_day
-              elif cron == '51 15 * * *':
+              elif cron == '36 15 * * 1-5':
                   selected = 'announcements,delivery,bulk_block,corporate_actions,asm,gsm,pledges,high_low,breadth,regulatory_files,security_master,price_bands'
                   should_run = True
               elif cron == '21 1 * * 6':
