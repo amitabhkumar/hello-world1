@@ -10,7 +10,7 @@ on:
         required: false
   schedule:
     - cron: '37 2 * * 1-5'   # 08:07 IST Mon-Fri (Morning Scan 08:30)
-    - cron: '5 16 * * *'     # 21:35 IST Daily   (Evening Scan 22:00)
+    - cron: '30 15 * * 1-5'  # 21:00 IST Mon-Fri (Before 21:40 TITAN pipeline)
     - cron: '5 2 * * 6'      # 07:35 IST Sat     (Weekly Review 08:00)
 
 permissions:
