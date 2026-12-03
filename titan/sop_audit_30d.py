@@ -9,7 +9,9 @@
 - Auto-loads Incoming reference feeds (ca_feed_*.csv, etf_list_*.csv, symbol_sector_map.csv)
   with full backward CA adjustment (price * factor, volume / factor) and sector_map_coverage stats.
 - Pre-filters Incoming NSE feeds (bulk_deals, block_deals, ca_feed, eq_band_changes, announcements)
-  for shortlisted + carried-forward symbols into digest['incoming_evidence'] (0 LLM credits).
+  for shortlisted + carried-forward symbols into digest['incoming_evidence'] with ZERO row truncation.
+- Preserves parent Research_Ledger pending counts & date buckets without zeroing out.
+- Attaches latest-date peer 1/3/5/20-session returns in digest['peer_context'].
 - Reads EOD Bhavcopies & Indices from both Market_Data/Historical and Market_Data/Incoming.
 - Writes CSVs & compact digest to Market_Data/Processed, summary to Logs, and local audit_30d_output/."""
 from __future__ import annotations
@@ -309,16 +311,16 @@ def pick_col(df: pd.DataFrame, candidates: list[str]) -> str | None:
 def pick_latest_incoming(
     incoming_files: list[dict[str, Any]], pattern: str
 ) -> dict[str, Any] | None:
-    matched: list[tuple[str, dict[str, Any]]] = []
+    matched: list[tuple[str, str, dict[str, Any]]] = []
     for f in incoming_files:
         m = re.search(pattern, f["name"], re.IGNORECASE)
         if m:
             dt_key = f"{m.group(3)}-{m.group(2)}-{m.group(1)}"
-            matched.append((dt_key, f))
+            matched.append((dt_key, f.get("modifiedTime", ""), f))
     if not matched:
         return None
-    matched.sort(key=lambda x: x[0])
-    return matched[-1][1]
+    matched.sort(key=lambda x: (x[0], x[1]))
+    return matched[-1][2]
 
 
 def extract_internal_trade_date(df: pd.DataFrame, date_candidates: list[str]) -> str | None:
@@ -501,6 +503,13 @@ def load_incoming_reference_data(
             "official_etf_list": etf_file["name"] if etf_file else None,
             "ca_feed": ca_file["name"] if ca_file else None,
             "symbol_sector_map": sector_file["name"] if sector_file else None,
+        },
+        "source_modified_times": {
+            "sec_list": sec_file.get("modifiedTime") if sec_file else None,
+            "gsm_list": gsm_file.get("modifiedTime") if gsm_file else None,
+            "st_asm_list": asm_file.get("modifiedTime") if asm_file else None,
+            "eq_band_changes": band_file.get("modifiedTime") if band_file else None,
+            "ca_feed": ca_file.get("modifiedTime") if ca_file else None,
         },
         "sec_info": sec_info,
         "gsm_symbols": load_symbol_set(gsm_file),
@@ -1122,6 +1131,7 @@ def load_research_ledger_continuity(token: str) -> dict[str, Any]:
         for f in ledger_files
         if re.match(r"^TITAN_V3\.0_\d{4}-\d{2}-\d{2}_", f["name"], re.IGNORECASE)
         and f["name"].lower().endswith(".json")
+        and not re.search(r"_(DELIVERY|CHECKPOINT)\.json$", f["name"], re.IGNORECASE)
     ]
     v3_jsons.sort(key=lambda x: x.get("modifiedTime", ""), reverse=True)
     if not v3_jsons:
@@ -1136,7 +1146,43 @@ def load_research_ledger_continuity(token: str) -> dict[str, Any]:
     headlines = raw.get("headlines") or raw.get("headline") or []
     flagged = raw.get("flagged_cards") or raw.get("flagged") or []
     developing = raw.get("developing") or []
-    pending = raw.get("pending") or []
+
+    # Collect pending items from all valid SOP V3.0 list keys
+    pending_list: list[Any] = []
+    pending_source_path = "none"
+    for key in ("pending", "pending_research", "pending_items", "inherited_pending"):
+        val = raw.get(key)
+        if isinstance(val, list) and len(val) > len(pending_list):
+            pending_list = val
+            pending_source_path = f"top_level.{key}"
+
+    ow = raw.get("outstanding_work") if isinstance(raw.get("outstanding_work"), dict) else {}
+    cf_parent = raw.get("carry_forward") if isinstance(raw.get("carry_forward"), dict) else {}
+    for container_name, container in [("outstanding_work", ow), ("carry_forward", cf_parent)]:
+        for key in ("pending", "pending_research", "pending_items", "inherited_pending"):
+            val = container.get(key)
+            if isinstance(val, list) and len(val) > len(pending_list):
+                pending_list = val
+                pending_source_path = f"{container_name}.{key}"
+
+    # Preserve bucketed counts if the parent ledger stored summarized date buckets instead of a full array
+    parent_buckets: dict[str, int] = {}
+    bucket_source_path = "derived_from_pending_list"
+    for container_name, container in [("top_level", raw), ("carry_forward", cf_parent), ("outstanding_work", ow)]:
+        for bkey in ("pending_by_session_date", "inherited_pending_by_date", "pending_buckets"):
+            bval = container.get(bkey)
+            if isinstance(bval, dict) and bval:
+                cleaned = {str(k): int(v) for k, v in bval.items() if isinstance(v, (int, float))}
+                if sum(cleaned.values()) > sum(parent_buckets.values()):
+                    parent_buckets = cleaned
+                    bucket_source_path = f"{container_name}.{bkey}"
+
+    parent_reported_total = 0
+    for container in (raw, cf_parent, ow):
+        for ckey in ("pending_total_count", "inherited_pending_count", "pending_count", "stale_pending_count"):
+            cval = container.get(ckey)
+            if isinstance(cval, (int, float)) and int(cval) > parent_reported_total:
+                parent_reported_total = int(cval)
 
     promoted_warnings: list[dict[str, Any]] = []
     raw_warning_count = 0
@@ -1178,34 +1224,47 @@ def load_research_ledger_continuity(token: str) -> dict[str, Any]:
     stale_items: list[dict[str, Any]] = []
     upcoming_count = 0
 
-    if isinstance(pending, list):
-        for p in pending:
-            if not isinstance(p, dict):
-                continue
-            eid = str(p.get("event_id") or "")
-            pt = str(p.get("public_time") or "")
-            m1 = re.search(r"(\d{4})(\d{2})(\d{2})", eid)
-            m2 = re.search(r"(\d{4}-\d{2}-\d{2})", pt)
-            if m2:
-                pending_by_date[m2.group(1)] += 1
-            elif m1:
-                pending_by_date[f"{m1.group(1)}-{m1.group(2)}-{m1.group(3)}"] += 1
-            else:
-                pending_by_date["unknown_date"] += 1
+    for p in pending_list:
+        if not isinstance(p, dict):
+            continue
+        eid = str(p.get("event_id") or "")
+        pt = str(p.get("public_time") or "")
+        m1 = re.search(r"(\d{4})(\d{2})(\d{2})", eid)
+        m2 = re.search(r"(\d{4}-\d{2}-\d{2})", pt)
+        if m2:
+            pending_by_date[m2.group(1)] += 1
+        elif m1:
+            pending_by_date[f"{m1.group(1)}-{m1.group(2)}-{m1.group(3)}"] += 1
+        else:
+            pending_by_date["unknown_date"] += 1
 
-            cp_date = parse_checkpoint_date(p.get("next_checkpoint"))
-            if cp_date is not None and cp_date < today_ist:
-                stale_items.append(
-                    {
-                        "event_id": p.get("event_id"),
-                        "issuer": p.get("issuer"),
-                        "next_checkpoint": p.get("next_checkpoint"),
-                        "checkpoint_date_parsed": cp_date.isoformat(),
-                        "days_overdue": (today_ist - cp_date).days,
-                    }
-                )
-            else:
-                upcoming_count += 1
+        cp_date = parse_checkpoint_date(p.get("next_checkpoint"))
+        if cp_date is not None and cp_date < today_ist:
+            stale_items.append(
+                {
+                    "event_id": p.get("event_id"),
+                    "issuer": p.get("issuer"),
+                    "next_checkpoint": p.get("next_checkpoint"),
+                    "checkpoint_date_parsed": cp_date.isoformat(),
+                    "days_overdue": (today_ist - cp_date).days,
+                }
+            )
+        else:
+            upcoming_count += 1
+
+    # Reconcile list-derived vs parent-summarized buckets so pending work never silently resets to 0
+    if sum(parent_buckets.values()) > sum(pending_by_date.values()):
+        final_buckets = dict(sorted(parent_buckets.items(), reverse=True))
+    else:
+        final_buckets = dict(sorted(pending_by_date.items(), reverse=True))
+
+    final_pending_total = max(len(pending_list), sum(final_buckets.values()), parent_reported_total)
+    final_stale_count = len(stale_items)
+    if final_stale_count == 0 and final_buckets:
+        for dt_str, cnt in final_buckets.items():
+            parsed_bdt = parse_checkpoint_date(dt_str)
+            if parsed_bdt is not None and parsed_bdt < today_ist:
+                final_stale_count += int(cnt)
 
     def extract_syms(items: Any) -> list[str]:
         if not isinstance(items, list):
@@ -1238,10 +1297,18 @@ def load_research_ledger_continuity(token: str) -> dict[str, Any]:
             "warnings_promoted_to_carry_forward": len(promoted_warnings),
             "mismatch_flag": raw_warning_count != len(promoted_warnings),
         },
-        "pending_total_count": len(pending) if isinstance(pending, (list, dict)) else 0,
-        "stale_pending_count": len(stale_items),
-        "upcoming_or_unparsed_pending_count": upcoming_count,
-        "pending_by_session_date": dict(sorted(pending_by_date.items(), reverse=True)),
+        "pending_total_count": final_pending_total,
+        "stale_pending_count": final_stale_count,
+        "upcoming_or_unparsed_pending_count": max(0, final_pending_total - final_stale_count),
+        "pending_by_session_date": final_buckets,
+        "pending_reconciliation": {
+            "pending_list_source_path": pending_source_path,
+            "pending_list_len": len(pending_list),
+            "bucket_source_path": bucket_source_path,
+            "bucket_sum": sum(final_buckets.values()),
+            "parent_reported_total": parent_reported_total,
+            "opening_balance_preserved": final_pending_total,
+        },
         "stale_pending_sample": stale_items[:15],
     }
 
@@ -1333,12 +1400,7 @@ def build_route_coverage(
     }
 
 
-def build_incoming_evidence(
-    token: str,
-    incoming_files: list[dict[str, Any]],
-    digest: dict[str, Any],
-) -> dict[str, Any]:
-    """Pre-filter Market_Data/Incoming/ feeds for shortlisted + carried-forward symbols (0 LLM credits)."""
+def collect_target_symbols(digest: dict[str, Any]) -> set[str]:
     target_symbols: set[str] = set()
     for key in (
         "baseline_top5_rvol20_positive",
@@ -1356,6 +1418,95 @@ def build_incoming_evidence(
         if sym:
             target_symbols.add(str(sym).strip().upper())
 
+    return target_symbols
+
+
+def build_peer_context(
+    nse_df: pd.DataFrame,
+    target_symbols: set[str],
+    latest_dt: str,
+) -> dict[str, Any]:
+    """Attach latest-date 1/3/5/20-session peer returns from ref_a_nse_30d_metrics (zero stale rows)."""
+    if nse_df.empty or not target_symbols:
+        return {"status": "skipped", "trading_date": latest_dt, "peers_by_symbol": {}}
+
+    day = nse_df[
+        (nse_df["trading_date"] == latest_dt)
+        & (nse_df["data_quality_ok"])
+        & (nse_df["is_eq_be"])
+        & (~nse_df["ca_anomaly_flag"])
+        & (~nse_df["is_etf_or_non_ordinary"])
+    ].copy()
+
+    peer_cols = [
+        "symbol", "series", "close", "ret_1d_pct", "ret_3d_pct", "ret_5d_pct",
+        "ret_20d_pct", "rvol20", "reported_turnover",
+    ]
+    peer_cols = [c for c in peer_cols if c in day.columns]
+
+    peers_by_symbol: dict[str, Any] = {}
+    for sym in sorted(target_symbols):
+        sym_rows = day[day["symbol"].str.upper() == sym]
+        if sym_rows.empty:
+            peers_by_symbol[sym] = {
+                "trading_date": latest_dt,
+                "sector_index_name": None,
+                "peer_status": "symbol_not_in_latest_nse_ordinary_eq_be",
+                "peers": [],
+            }
+            continue
+
+        row = sym_rows.iloc[0]
+        sec = row.get("sector_index_name")
+        if pd.notna(sec) and str(sec).strip():
+            sec_str = str(sec).strip()
+            same_sec = day[
+                (day["sector_index_name"] == sec_str) & (day["symbol"].str.upper() != sym)
+            ].sort_values("reported_turnover", ascending=False).head(5)
+            peers_by_symbol[sym] = {
+                "trading_date": latest_dt,
+                "sector_index_name": sec_str,
+                "symbol_returns": {
+                    "ret_1d_pct": row.get("ret_1d_pct"),
+                    "ret_3d_pct": row.get("ret_3d_pct"),
+                    "ret_5d_pct": row.get("ret_5d_pct"),
+                    "ret_20d_pct": row.get("ret_20d_pct"),
+                },
+                "peer_status": "same_sector_peers_loaded",
+                "peers": same_sec[peer_cols].to_dict(orient="records"),
+            }
+        else:
+            peers_by_symbol[sym] = {
+                "trading_date": latest_dt,
+                "sector_index_name": None,
+                "symbol_returns": {
+                    "ret_1d_pct": row.get("ret_1d_pct"),
+                    "ret_3d_pct": row.get("ret_3d_pct"),
+                    "ret_5d_pct": row.get("ret_5d_pct"),
+                    "ret_20d_pct": row.get("ret_20d_pct"),
+                },
+                "peer_status": "unmapped_in_symbol_sector_map_check_ref_a_nse_30d_metrics_csv_for_named_comparators",
+                "peers": [],
+            }
+
+    return sanitize_json(
+        {
+            "status": "loaded",
+            "trading_date": latest_dt,
+            "symbols_evaluated": len(peers_by_symbol),
+            "peers_by_symbol": peers_by_symbol,
+        }
+    )
+
+
+def build_incoming_evidence(
+    token: str,
+    incoming_files: list[dict[str, Any]],
+    digest: dict[str, Any],
+    ref_data: dict[str, Any],
+) -> dict[str, Any]:
+    """Pre-filter Market_Data/Incoming/ feeds for shortlisted + carried-forward symbols with ZERO truncation."""
+    target_symbols = collect_target_symbols(digest)
     if not target_symbols:
         return {"status": "skipped", "reason": "No target symbols found in digest"}
 
@@ -1372,9 +1523,9 @@ def build_incoming_evidence(
                 return f
         return None
 
-    def filter_csv(file_meta: dict[str, Any] | None, max_rows: int = 30) -> dict[str, Any]:
+    def filter_csv_no_truncation(file_meta: dict[str, Any] | None) -> dict[str, Any]:
         if not file_meta:
-            return {"file": None, "match_count": 0, "matches": []}
+            return {"file": None, "match_count": 0, "returned_count": 0, "truncated": False, "matches": []}
         try:
             raw_bytes = download_bytes(token, file_meta["id"])
             df = pd.read_csv(io.BytesIO(raw_bytes))
@@ -1388,15 +1539,19 @@ def build_incoming_evidence(
                     "file": file_meta["name"],
                     "modified_time": file_meta.get("modifiedTime"),
                     "match_count": 0,
+                    "returned_count": 0,
+                    "truncated": False,
                     "matches": [],
                     "note": "symbol column not found",
                 }
             mask = df[sym_col].astype(str).str.strip().str.upper().isin(target_symbols)
-            sub = df.loc[mask].head(max_rows).fillna("")
+            sub = df.loc[mask].fillna("")
             return {
                 "file": file_meta["name"],
                 "modified_time": file_meta.get("modifiedTime"),
                 "match_count": int(mask.sum()),
+                "returned_count": int(len(sub)),
+                "truncated": False,
                 "matches": sub.to_dict(orient="records"),
             }
         except Exception as exc:
@@ -1405,6 +1560,8 @@ def build_incoming_evidence(
                 "modified_time": file_meta.get("modifiedTime"),
                 "error": str(exc),
                 "match_count": 0,
+                "returned_count": 0,
+                "truncated": False,
                 "matches": [],
             }
 
@@ -1412,11 +1569,21 @@ def build_incoming_evidence(
         {
             "status": "loaded",
             "symbols_checked_count": len(target_symbols),
-            "bulk_deals": filter_csv(latest_match("bulk_deals_", ".csv")),
-            "block_deals": filter_csv(latest_match("block_deals_", ".csv")),
-            "ca_feed": filter_csv(latest_match("ca_feed_", ".csv")),
-            "eq_band_changes": filter_csv(latest_match("eq_band_changes_", ".csv")),
-            "announcements": filter_csv(latest_match("announcements_", ".csv"), max_rows=40),
+            "restriction_files_checked": {
+                "sec_list": ref_data["sources"].get("sec_list"),
+                "sec_list_modified_time": ref_data.get("source_modified_times", {}).get("sec_list"),
+                "gsm_list": ref_data["sources"].get("gsm_list"),
+                "gsm_list_modified_time": ref_data.get("source_modified_times", {}).get("gsm_list"),
+                "st_asm_list": ref_data["sources"].get("st_asm_list"),
+                "st_asm_list_modified_time": ref_data.get("source_modified_times", {}).get("st_asm_list"),
+                "eq_band_changes": ref_data["sources"].get("eq_band_changes"),
+                "eq_band_changes_modified_time": ref_data.get("source_modified_times", {}).get("eq_band_changes"),
+            },
+            "bulk_deals": filter_csv_no_truncation(latest_match("bulk_deals_", ".csv")),
+            "block_deals": filter_csv_no_truncation(latest_match("block_deals_", ".csv")),
+            "ca_feed": filter_csv_no_truncation(latest_match("ca_feed_", ".csv")),
+            "eq_band_changes": filter_csv_no_truncation(latest_match("eq_band_changes_", ".csv")),
+            "announcements": filter_csv_no_truncation(latest_match("announcements_", ".csv")),
         }
     )
 
@@ -1674,8 +1841,15 @@ def main() -> None:
         nse_df, bse_df, idx_df, ref_data, carry_forward, integrity_log, ca_applied
     )
 
+    target_symbols = collect_target_symbols(digest)
+    latest_dt = str(digest.get("latest_trading_date") or "")
     try:
-        digest["incoming_evidence"] = build_incoming_evidence(token, incoming_files, digest)
+        digest["peer_context"] = build_peer_context(nse_df, target_symbols, latest_dt)
+    except Exception as e:
+        digest["peer_context"] = {"status": "error", "error": str(e)}
+
+    try:
+        digest["incoming_evidence"] = build_incoming_evidence(token, incoming_files, digest, ref_data)
     except Exception as e:
         digest["incoming_evidence"] = {"status": "error", "error": str(e)}
 
@@ -1710,9 +1884,12 @@ def main() -> None:
             "route_coverage_summary": digest.get("route_coverage", {}).get("summary", {}),
             "ca_feed_status": digest.get("ca_feed_status", {}),
             "incoming_evidence_status": digest.get("incoming_evidence", {}).get("status"),
+            "peer_context_status": digest.get("peer_context", {}).get("status"),
             "carry_forward_warnings_audit": carry_forward.get("warnings_audit", {}),
+            "carry_forward_pending_total_count": carry_forward.get("pending_total_count", 0),
             "carry_forward_stale_pending_count": carry_forward.get("stale_pending_count", 0),
             "carry_forward_pending_by_session_date": carry_forward.get("pending_by_session_date", {}),
+            "carry_forward_pending_reconciliation": carry_forward.get("pending_reconciliation", {}),
             "nse_all_series_30d": {
                 "rows": int(len(nse_df)),
                 "unique_dates": int(nse_df["trading_date"].nunique()) if not nse_df.empty else 0,
