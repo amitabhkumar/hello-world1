@@ -10,6 +10,7 @@
   with full backward CA adjustment (price * factor, volume / factor) and sector_map_coverage stats.
 - Pre-filters Incoming NSE feeds (bulk_deals, block_deals, ca_feed, eq_band_changes, announcements)
   for shortlisted + carried-forward symbols into digest['incoming_evidence'] (0 LLM credits).
+- Reads EOD Bhavcopies & Indices from both Market_Data/Historical and Market_Data/Incoming.
 - Writes CSVs & compact digest to Market_Data/Processed, summary to Logs, and local audit_30d_output/."""
 from __future__ import annotations
 
@@ -1643,6 +1644,7 @@ def main() -> None:
 
     hist_files = list_folder_files(token, historical_id)
     incoming_files = list_folder_files(token, incoming_id)
+    eod_files = hist_files + incoming_files
     today_iso = datetime.now(IST).date().isoformat()
 
     integrity_log: dict[str, list[dict[str, Any]]] = {
@@ -1651,9 +1653,9 @@ def main() -> None:
         "future_dates_rejected": [],
     }
     ref_data = load_incoming_reference_data(token, incoming_files)
-    idx_df = compute_nse_indices_30d(token, hist_files)
+    idx_df = compute_nse_indices_30d(token, eod_files)
 
-    bse_df_raw = compute_bse_30d(token, hist_files, ref_data, integrity_log, today_iso)
+    bse_df_raw = compute_bse_30d(token, eod_files, ref_data, integrity_log, today_iso)
     if not bse_df_raw.empty and "isin" in bse_df_raw.columns:
         valid_bse_isin = (
             bse_df_raw[bse_df_raw["isin"].astype(str).str.startswith("IN")]
@@ -1663,7 +1665,7 @@ def main() -> None:
             zip(valid_bse_isin["symbol"].str.upper(), valid_bse_isin["isin"])
         )
 
-    nse_raw, ca_applied = compute_nse_all_series_30d(token, hist_files, ref_data, integrity_log, today_iso)
+    nse_raw, ca_applied = compute_nse_all_series_30d(token, eod_files, ref_data, integrity_log, today_iso)
     nse_df = attach_benchmark_and_sector_excess(nse_raw, idx_df, ref_data["sector_map_df"])
     bse_df = attach_benchmark_and_sector_excess(bse_df_raw, idx_df, ref_data["sector_map_df"])
 
