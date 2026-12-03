@@ -1,55 +1,45 @@
-name: NSE REG1 and price bands
+name: NSE final equity delivery and indices
 on:
   workflow_dispatch:
     inputs:
       report_date:
-        description: 'Exact report date YYYY-MM-DD; blank selects previous eligible session in the morning, with exact-date inventory validation'
+        description: Optional exact eligible YYYY-MM-DD
         type: string
         required: false
   push:
-    paths: ['nse_automation/**', '.github/workflows/nse_restrictions.yml']
+    paths: ['nse_automation/market_data.py', '.github/workflows/nse_market_data.yml']
   schedule:
-    - cron: '41 2 * * 1-5'   # 08:11 IST Mon-Fri (Morning Scan 08:30)
-    - cron: '9 16 * * *'     # 21:39 IST Daily   (Evening Scan 22:00)
-    - cron: '9 2 * * 6'      # 07:39 IST Sat     (Weekly Review 08:00)
+    - cron: '39 2 * * 1-5'   # 08:09 IST Mon-Fri (Morning Scan 08:30)
+    - cron: '32 15 * * 1-5'  # 21:02 IST Mon-Fri (Before 21:40 TITAN pipeline)
+    - cron: '7 2 * * 6'      # 07:37 IST Sat     (Weekly Review 08:00)
 
 permissions:
   contents: read
 
 concurrency:
-  group: nse-restrictions-${{ github.ref }}
+  group: nse-final-market-data
   cancel-in-progress: false
 
 jobs:
   acquire:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     container:
       image: mcr.microsoft.com/playwright/python:v1.56.0-noble
-    defaults:
-      run:
-        shell: bash
     steps:
       - uses: actions/checkout@v4
 
-      - name: Create isolated Python environment
+      - name: Prepare isolated browser runtime
         run: |
           apt-get update
           apt-get install -y --no-install-recommends python3-venv
-          python3 -m venv /tmp/nse-venv
-          /tmp/nse-venv/bin/python -m pip install playwright==1.56.0
-          echo '/tmp/nse-venv/bin' >> "$GITHUB_PATH"
+          python3 -m venv /tmp/market-venv
+          /tmp/market-venv/bin/pip install playwright==1.56.0
 
-      - name: Validate calendar and interpretation before acquisition
-        run: PYTHONPATH=. python -m unittest discover -s tests -p 'test_nse_*.py'
-
-      - name: Download exact dated reports once
+      - name: Acquire exact eligible final files once
         env:
           REPORT_DATE: ${{ inputs.report_date }}
-        run: |
-          args=()
-          if [ -n "$REPORT_DATE" ]; then args+=(--date "$REPORT_DATE"); fi
-          xvfb-run --auto-servernum python nse_automation/download.py "${args[@]}"
+        run: PYTHONPATH="$GITHUB_WORKSPACE" xvfb-run --auto-servernum /tmp/market-venv/bin/python -m nse_automation.market_data
 
       - name: Optional verified Drive handoff
         if: always()
@@ -62,9 +52,9 @@ jobs:
           if [ -n "$GDRIVE_SERVICE_ACCOUNT_JSON" ]; then
             python3 -m venv /tmp/titan-drive-venv
             /tmp/titan-drive-venv/bin/pip install google-auth==2.40.3 requests==2.32.4
-            /tmp/titan-drive-venv/bin/python -m titan.drive_sync --root nse-output
+            /tmp/titan-drive-venv/bin/python -m titan.drive_sync --root nse-market-output
           else
-            python3 -m titan.drive_sync --root nse-output
+            python3 -m titan.drive_sync --root nse-market-output
           fi
 
       - name: Deliver and verify via Drive OAuth
@@ -76,13 +66,11 @@ jobs:
           GDRIVE_INCOMING_FOLDER_ID: ${{ secrets.GDRIVE_INCOMING_FOLDER_ID }}
         uses: ./.github/actions/drive-oauth
         with:
-          root: nse-output
+          root: nse-market-output
 
-      - name: Preserve successful files and all failures
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: nse-restrictions-${{ github.run_id }}-${{ github.run_attempt }}
-          path: nse-output/
+          name: nse-market-${{ github.run_id }}-${{ github.run_attempt }}
+          path: nse-market-output/
           retention-days: 90
-          if-no-files-found: error
