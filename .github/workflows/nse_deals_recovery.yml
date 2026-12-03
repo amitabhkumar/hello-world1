@@ -10,7 +10,7 @@ on:
     paths: ['.github/workflows/nse_deals_recovery.yml']
   schedule:
     - cron: '43 2 * * 1-5'   # 08:13 IST Mon-Fri (Morning Scan 08:30)
-    - cron: '11 16 * * *'    # 21:41 IST Daily   (Evening Scan 22:00)
+    - cron: '35 15 * * 1-5'  # 21:05 IST Mon-Fri (Before 21:40 TITAN pipeline)
     - cron: '11 2 * * 6'     # 07:41 IST Sat     (Weekly Review 08:00)
 
 permissions:
