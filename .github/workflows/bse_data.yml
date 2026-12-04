@@ -34,12 +34,11 @@ jobs:
   acquire:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    container:
+      image: mcr.microsoft.com/playwright/python:v1.56.0-noble
+      options: --ipc=host --init
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
 
       - name: Resolve SOP V3.0 schedule and calendar gate
         id: gate
@@ -48,7 +47,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           EVENT_CRON: ${{ github.event.schedule }}
         run: |
-          python - <<'PYCODE'
+          python3 - <<'PYCODE'
           import json, os
           from datetime import datetime
           from pathlib import Path
@@ -100,24 +99,22 @@ jobs:
           key: bse-originals-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: bse-originals-
 
-      - name: Run unit tests
-        if: steps.gate.outputs.should_run == 'true'
-        run: python -m unittest discover -s tests -v
-
       - name: Install dependencies
         if: steps.gate.outputs.should_run == 'true'
-        run: pip install -r requirements-bse.txt
+        run: |
+          pip install --break-system-packages -r requirements-bse.txt
+          pip install --break-system-packages playwright==1.56.0
 
-      - name: Install Playwright Chromium
+      - name: Run unit tests
         if: steps.gate.outputs.should_run == 'true'
-        run: python -m playwright install --with-deps chromium
+        run: python3 -m unittest discover -s tests -v
 
       - name: Resolve optional saved-artifact continuation
         if: steps.gate.outputs.should_run == 'true'
         env:
           REQUESTED_RESUME_RUN: ${{ inputs.resume_run_id }}
         run: |
-          python - <<'PYCODE'
+          python3 - <<'PYCODE'
           import os,json,re
           from pathlib import Path
           value=os.getenv('REQUESTED_RESUME_RUN','')
@@ -154,13 +151,13 @@ jobs:
         run: |
           args=(--datasets "${DATASETS:-all}")
           if [ -n "$REPORT_DATE" ]; then args+=(--date "$REPORT_DATE"); fi
-          xvfb-run --auto-servernum python -m titan.bse_data "${args[@]}"
+          xvfb-run --auto-servernum python3 -m titan.bse_data "${args[@]}"
 
       - name: Prepare verified originals for next unattended run
         if: always() && steps.gate.outputs.should_run == 'true'
         id: originals
         run: |
-          python - <<'PYCODE'
+          python3 - <<'PYCODE'
           import os,json,shutil,hashlib
           from pathlib import Path
           source=Path('bse_data_output/shareholding')
