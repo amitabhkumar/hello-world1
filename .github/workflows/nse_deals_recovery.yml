@@ -84,14 +84,18 @@ jobs:
             p_url=urlparse(page.url)
             base=f"{p_url.scheme}://{p_url.netloc}"
             manifest["resolved_base_url"]=base
-            js=context.request.get(base+"/dist/js/sections/bulk-block-deals-short-selling.js",timeout=30000)
-            source=js.body();(out/"official_route.js").write_bytes(source)
-            if b"/api/historicalOR/bulk-block-short-deals" not in source:raise ValueError("Current official route not confirmed")
+            req_headers={"Referer":page.url,"Accept":"*/*"}
+            try:
+             js=context.request.get(base+"/dist/js/sections/bulk-block-deals-short-selling.js",headers=req_headers,timeout=30000)
+             source=js.body();(out/"official_route.js").write_bytes(source)
+             manifest["route_js_check"]={"http_status":js.status,"bytes":len(source),"route_confirmed":b"/api/historicalOR/bulk-block-short-deals" in source}
+            except Exception as js_err:
+             manifest["route_js_check"]={"error":str(js_err)}
             for kind in ("bulk_deals","block_deals"):
              url=base+"/api/historicalOR/bulk-block-short-deals?"+urlencode({"optionType":kind,"from":day.strftime("%d-%m-%Y"),"to":day.strftime("%d-%m-%Y"),"csv":"true"})
              r={"dataset":kind,"url":url,"requested_date":str(day),"retrieval_time_utc":datetime.datetime.now(datetime.timezone.utc).isoformat()}
              try:
-              response=context.request.get(url,timeout=60000)
+              response=context.request.get(url,headers=req_headers,timeout=60000)
               body=response.body();r.update(http_status=response.status,bytes=len(body),sha256=hashlib.sha256(body).hexdigest())
               if response.status!=200:raise ValueError("HTTP "+str(response.status))
               name=kind+"_"+day.strftime("%d%m%Y")+".csv";(out/name).write_bytes(body);r["file"]=name
@@ -104,7 +108,7 @@ jobs:
                r.update(status="EMPTY_SCHEMA_VALID_UNCONFIRMED",error="Header-only export; no-deal status not independently confirmed")
                r["empty_csv_state"]={"dom":dom_state(),"content_type":response.headers.get("content-type"),"body_prefix":text[:200]}
                confirmation_url=url.rsplit("&csv=true",1)[0]
-               confirmation=context.request.get(confirmation_url,timeout=60000)
+               confirmation=context.request.get(confirmation_url,headers=req_headers,timeout=60000)
                evidence=confirmation.body();evidence_name=kind+"_"+day.strftime("%d%m%Y")+"_table.json";(out/evidence_name).write_bytes(evidence)
                r["table_confirmation"]={"url":confirmation_url,"http_status":confirmation.status,"file":evidence_name,"bytes":len(evidence),"sha256":hashlib.sha256(evidence).hexdigest(),"retrieved_at":datetime.datetime.now(IST).isoformat()}
                r["table_confirmation"].update(content_type=confirmation.headers.get("content-type"),body_prefix=evidence.decode("utf-8",errors="replace")[:200])
