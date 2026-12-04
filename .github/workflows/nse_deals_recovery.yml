@@ -48,7 +48,7 @@ jobs:
           import csv, io, json, hashlib, os, pathlib, datetime, sys, time
           from decimal import Decimal
           from nse_automation.download import select_date, IST, CALENDAR_SOURCES
-          from urllib.parse import urlencode
+          from urllib.parse import urlencode, urlparse
           from playwright.sync_api import sync_playwright
           out=pathlib.Path("nse-deals-output");out.mkdir(exist_ok=True)
           manifest={"route":"NSE published historicalOR CSV export; not a static archive","retry_policy":"NONE","datasets":[],"commit":os.environ.get("GITHUB_SHA"),"run_id":os.environ.get("GITHUB_RUN_ID"),"attempt":os.environ.get("GITHUB_RUN_ATTEMPT"),"started_at":datetime.datetime.now(IST).isoformat(),"calendar_sources":CALENDAR_SOURCES,"drive_status":"NOT_TRANSFERRED","publication_timestamp":None}
@@ -81,11 +81,14 @@ jobs:
             finally:
              wait["elapsed_ms"]=(time.perf_counter_ns()-start)/1_000_000
              wait["after"]=dom_state()
-            js=context.request.get("https://www.nseindia.com/dist/js/sections/bulk-block-deals-short-selling.js",timeout=30000)
+            p_url=urlparse(page.url)
+            base=f"{p_url.scheme}://{p_url.netloc}"
+            manifest["resolved_base_url"]=base
+            js=context.request.get(base+"/dist/js/sections/bulk-block-deals-short-selling.js",timeout=30000)
             source=js.body();(out/"official_route.js").write_bytes(source)
             if b"/api/historicalOR/bulk-block-short-deals" not in source:raise ValueError("Current official route not confirmed")
             for kind in ("bulk_deals","block_deals"):
-             url="https://www.nseindia.com/api/historicalOR/bulk-block-short-deals?"+urlencode({"optionType":kind,"from":day.strftime("%d-%m-%Y"),"to":day.strftime("%d-%m-%Y"),"csv":"true"})
+             url=base+"/api/historicalOR/bulk-block-short-deals?"+urlencode({"optionType":kind,"from":day.strftime("%d-%m-%Y"),"to":day.strftime("%d-%m-%Y"),"csv":"true"})
              r={"dataset":kind,"url":url,"requested_date":str(day),"retrieval_time_utc":datetime.datetime.now(datetime.timezone.utc).isoformat()}
              try:
               response=context.request.get(url,timeout=60000)
