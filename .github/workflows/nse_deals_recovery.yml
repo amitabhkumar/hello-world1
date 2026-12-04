@@ -34,7 +34,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends python3-venv
           python3 -m venv /tmp/deals-venv
-          /tmp/deals-venv/bin/pip install playwright==1.56.0
+          /tmp/deals-venv/bin/pip install playwright==1.56.0 curl_cffi
 
       - name: Test date selection and validation
         run: PYTHONPATH=. /tmp/deals-venv/bin/python deals_checks/test_schedule.py
@@ -50,6 +50,7 @@ jobs:
           from nse_automation.download import select_date, IST, CALENDAR_SOURCES
           from urllib.parse import urlencode, urlparse
           from playwright.sync_api import sync_playwright
+          from curl_cffi import requests as cffi_requests
           out=pathlib.Path("nse-deals-output");out.mkdir(exist_ok=True)
           manifest={"route":"NSE published historicalOR CSV export; not a static archive","retry_policy":"NONE","datasets":[],"commit":os.environ.get("GITHUB_SHA"),"run_id":os.environ.get("GITHUB_RUN_ID"),"attempt":os.environ.get("GITHUB_RUN_ATTEMPT"),"started_at":datetime.datetime.now(IST).isoformat(),"calendar_sources":CALENDAR_SOURCES,"drive_status":"NOT_TRANSFERRED","publication_timestamp":None}
           try:
@@ -67,6 +68,25 @@ jobs:
            browser=p.chromium.launch(headless=False,args=["--no-sandbox"])
            context=browser.new_context()
            page=context.new_page()
+           cffi_sess=None
+           def get_cffi(referer_url):
+            nonlocal cffi_sess
+            if cffi_sess is None:
+             cffi_sess=cffi_requests.Session(impersonate="chrome")
+             for c in context.cookies():
+              cffi_sess.cookies.set(c["name"], c["value"], domain=c.get("domain",""), path=c.get("path","/"))
+             cffi_sess.headers.update({"Referer":referer_url,"Accept":"text/csv,application/json,text/plain,*/*","Accept-Language":"en-US,en;q=0.9"})
+            return cffi_sess
+           def smart_get(target_url, referer_url):
+            res=page.evaluate("""async (u) => {
+             const r = await fetch(u, {credentials: 'include'});
+             const text = await r.text();
+             return {status: r.status, content_type: r.headers.get('content-type') || '', text};
+            }""", target_url)
+            if res["status"]==200:
+             return res["status"], res["text"].encode("utf-8"), res["content_type"], "browser_fetch"
+            resp=get_cffi(referer_url).get(target_url, timeout=60)
+            return resp.status_code, resp.content, resp.headers.get("content-type",""), "curl_cffi"
            try:
             page.goto("https://www.nseindia.com/all-reports",wait_until="domcontentloaded",timeout=60000)
             page.goto("https://www.nseindia.com/report-detail/display-bulk-and-block-deals",wait_until="domcontentloaded",timeout=60000)
@@ -84,20 +104,19 @@ jobs:
             p_url=urlparse(page.url)
             base=f"{p_url.scheme}://{p_url.netloc}"
             manifest["resolved_base_url"]=base
-            req_headers={"Referer":page.url,"Accept":"*/*"}
             try:
-             js=context.request.get(base+"/dist/js/sections/bulk-block-deals-short-selling.js",headers=req_headers,timeout=30000)
-             source=js.body();(out/"official_route.js").write_bytes(source)
-             manifest["route_js_check"]={"http_status":js.status,"bytes":len(source),"route_confirmed":b"/api/historicalOR/bulk-block-short-deals" in source}
+             js_status,source,_,js_via=smart_get(base+"/dist/js/sections/bulk-block-deals-short-selling.js", page.url)
+             (out/"official_route.js").write_bytes(source)
+             manifest["route_js_check"]={"http_status":js_status,"via":js_via,"bytes":len(source),"route_confirmed":b"/api/historicalOR/bulk-block-short-deals" in source}
             except Exception as js_err:
              manifest["route_js_check"]={"error":str(js_err)}
             for kind in ("bulk_deals","block_deals"):
              url=base+"/api/historicalOR/bulk-block-short-deals?"+urlencode({"optionType":kind,"from":day.strftime("%d-%m-%Y"),"to":day.strftime("%d-%m-%Y"),"csv":"true"})
              r={"dataset":kind,"url":url,"requested_date":str(day),"retrieval_time_utc":datetime.datetime.now(datetime.timezone.utc).isoformat()}
              try:
-              response=context.request.get(url,headers=req_headers,timeout=60000)
-              body=response.body();r.update(http_status=response.status,bytes=len(body),sha256=hashlib.sha256(body).hexdigest())
-              if response.status!=200:raise ValueError("HTTP "+str(response.status))
+              status,body,ctype,via=smart_get(url, page.url)
+              r.update(http_status=status,via=via,bytes=len(body),sha256=hashlib.sha256(body).hexdigest())
+              if status!=200:raise ValueError("HTTP "+str(status))
               name=kind+"_"+day.strftime("%d%m%Y")+".csv";(out/name).write_bytes(body);r["file"]=name
               text=body.decode("utf-8-sig")
               if text.lstrip().startswith("<"):raise ValueError("HTML instead of CSV")
@@ -106,13 +125,13 @@ jobs:
               if not header_required.issubset({k.strip() for k in r["fields"]}):raise ValueError("Missing required deal columns")
               if not rows:
                r.update(status="EMPTY_SCHEMA_VALID_UNCONFIRMED",error="Header-only export; no-deal status not independently confirmed")
-               r["empty_csv_state"]={"dom":dom_state(),"content_type":response.headers.get("content-type"),"body_prefix":text[:200]}
+               r["empty_csv_state"]={"dom":dom_state(),"content_type":ctype,"body_prefix":text[:200]}
                confirmation_url=url.rsplit("&csv=true",1)[0]
-               confirmation=context.request.get(confirmation_url,headers=req_headers,timeout=60000)
-               evidence=confirmation.body();evidence_name=kind+"_"+day.strftime("%d%m%Y")+"_table.json";(out/evidence_name).write_bytes(evidence)
-               r["table_confirmation"]={"url":confirmation_url,"http_status":confirmation.status,"file":evidence_name,"bytes":len(evidence),"sha256":hashlib.sha256(evidence).hexdigest(),"retrieved_at":datetime.datetime.now(IST).isoformat()}
-               r["table_confirmation"].update(content_type=confirmation.headers.get("content-type"),body_prefix=evidence.decode("utf-8",errors="replace")[:200])
-               obj=json.loads(evidence.decode("utf-8-sig")) if confirmation.status==200 else None
+               c_status,evidence,c_ctype,_=smart_get(confirmation_url, page.url)
+               evidence_name=kind+"_"+day.strftime("%d%m%Y")+"_table.json";(out/evidence_name).write_bytes(evidence)
+               r["table_confirmation"]={"url":confirmation_url,"http_status":c_status,"file":evidence_name,"bytes":len(evidence),"sha256":hashlib.sha256(evidence).hexdigest(),"retrieved_at":datetime.datetime.now(IST).isoformat()}
+               r["table_confirmation"].update(content_type=c_ctype,body_prefix=evidence.decode("utf-8",errors="replace")[:200])
+               obj=json.loads(evidence.decode("utf-8-sig")) if c_status==200 else None
                if isinstance(obj,dict) and obj.get("data")==[] and not obj.get("error") and not obj.get("showMessage"):
                 r.update(status="CONFIRMED_EMPTY_DATE_EXPORT",error=None,source_dates=[],coverage="CSV header and official table both report zero records for exact requested date; not a guarantee against later exchange revisions")
                manifest["datasets"].append(r)
