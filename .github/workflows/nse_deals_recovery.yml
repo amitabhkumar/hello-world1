@@ -70,7 +70,7 @@ jobs:
            page=context.new_page()
            cffi_sess=None
            def get_cffi(referer_url):
-            nonlocal cffi_sess
+            global cffi_sess
             if cffi_sess is None:
              cffi_sess=cffi_requests.Session(impersonate="chrome")
              for c in context.cookies():
